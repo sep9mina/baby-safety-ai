@@ -1,30 +1,26 @@
 """
-PyQt5 圖形介面整合版（持續整合中的競賽主程式）
+PyQt5 圖形介面整合版 － 操作者面板版（選單列保留 + 右側按鈕面板）
 目標：
-  把 Week1~3 的偵測、追蹤、目標鎖定、危險區域判定，整合進一個有「選單列
-  （Menu Bar）」的桌面視窗，取代原本純 cv2.imshow + 鍵盤快捷鍵的操作方式。
- 「增加 menubar -> 選擇相機、離開程式、設定目標」等修改，都在這一版實作。
+  把 Week1~3 的偵測、追蹤、目標鎖定、危險區域判定，整合進一個桌面視窗。
+  這一版在原本「選單列」之外，新增右側「操作面板」，
+  操作者可以直接點大按鈕完成所有操作，不用再開選單。
 
-跟 week1~3 的關係：
-  - Week1 的 YOLO 偵測、Week2 的 ByteTrack 追蹤 + 滑鼠鎖定目標、
-    Week3 的腳點計算 + 多邊形警戒區判定，邏輯完全保留，只是把「主迴圈」
-    從 while True 改成 QTimer 定時呼叫，把「cv2 視窗」改成 Qt 視窗。
+跟上一版的關係：
+  - 偵測、追蹤、警戒區判定、鏡像、美肌、矩形框選的邏輯完全沒變。
+  - 按鈕和選單共用同一組 QAction（單一事實來源），所以兩邊狀態永遠同步：
+    在選單點「鏡像」，面板上的鏡像按鈕也會跟著亮起來，反之亦然。
+  - 新增：大型狀態燈（待機 / 安全 / 目標遺失 / 危險閃爍）、目前模式提示、
+    攝影機下拉選單。美肌固定開啟（沒有開關）。
 
 安裝需求：
   pip install PyQt5 opencv-python ultralytics numpy
 
 用法：
-  py gui_app.py
-
-操作（原本的鍵盤快捷鍵，現在都在選單列裡）：
-  相機(C)  -> 選擇攝影機...              （原本沒有，新增功能）
-  目標(T)  -> 設定目標模式 / 解除目標鎖定  （原本滑鼠點擊 / 按 r）
-  警戒區(Z) -> 開始畫警戒區 / 矩形框選警戒區 / 封閉警戒區 / 清除警戒區
-  顯示(V)  -> 鏡像畫面 / 美肌
-  檔案(F)  -> 離開程式                   （原本按 q）
+  py gui_app_panel.py
 """
 
 import sys
+import time
 
 import cv2
 import numpy as np
@@ -35,10 +31,17 @@ from PyQt5.QtGui import QImage, QPixmap
 from PyQt5.QtWidgets import (
     QAction,
     QApplication,
+    QComboBox,
+    QFrame,
+    QGroupBox,
+    QHBoxLayout,
     QInputDialog,
     QLabel,
     QMainWindow,
     QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QStatusBar,
     QVBoxLayout,
     QWidget,
@@ -53,6 +56,95 @@ COLOR_ZONE = (0, 255, 255)      # 黃色：警戒區邊線
 COLOR_FOOT = (255, 0, 255)      # 洋紅色：腳點標記
 
 MODEL_NAME = "yolo11n.pt"
+
+# ---------------------------------------------------------------------------
+# 操作面板的樣式（Qt 的 CSS，顏色是一般 RGB 十六進位，不是 OpenCV 的 BGR）
+# ---------------------------------------------------------------------------
+PANEL_STYLE = """
+QWidget#panel {
+    background: #f8fafc;
+}
+QGroupBox {
+    font-size: 14px;
+    font-weight: bold;
+    color: #111827;
+    border: 1px solid #e2e8f0;
+    border-radius: 10px;
+    margin-top: 20px;
+    padding: 16px 8px 8px 8px;
+    background: #ffffff;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    subcontrol-position: top left;
+    left: 10px;
+    top: 0px;
+    padding: 1px 6px;
+    background: #f8fafc;
+    color: #111827;
+}
+QPushButton {
+    background: #f1f5f9;
+    color: #0f172a;
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    padding: 4px 8px;
+    font-size: 14px;
+    font-weight: bold;
+}
+QPushButton:hover {
+    background: #e2e8f0;
+}
+QPushButton:pressed {
+    background: #cbd5e1;
+}
+QPushButton:checked {
+    background: #2563eb;
+    color: #ffffff;
+    border: 1px solid #1d4ed8;
+}
+QPushButton#primary {
+    background: #16a34a;
+    color: #ffffff;
+    border: 1px solid #15803d;
+}
+QPushButton#primary:hover {
+    background: #15803d;
+}
+QPushButton#danger {
+    background: #fee2e2;
+    color: #b91c1c;
+    border: 1px solid #fca5a5;
+}
+QPushButton#danger:hover {
+    background: #fecaca;
+}
+QComboBox {
+    background: #ffffff;
+    color: #0f172a;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-size: 14px;
+}
+QComboBox QAbstractItemView {
+    background: #ffffff;
+    color: #0f172a;
+    font-size: 14px;
+    selection-background-color: #2563eb;
+    selection-color: #ffffff;
+}
+"""
+
+# 狀態燈：key -> (顯示文字, 背景色, 文字色)
+ALERT_STYLES = {
+    "idle": ("待機中\n尚未鎖定目標", "#e5e7eb", "#374151"),
+    "nozone": ("目標已鎖定\n尚未設定警戒區", "#dbeafe", "#1e40af"),
+    "lost": ("目標遺失\n畫面中找不到該幼童", "#fed7aa", "#9a3412"),
+    "safe": ("安全\n幼童在警戒區外", "#bbf7d0", "#166534"),
+    "danger_on": ("危險！\n幼童進入警戒區", "#dc2626", "#ffffff"),
+    "danger_off": ("危險！\n幼童進入警戒區", "#fecaca", "#991b1b"),
+}
 
 
 # ---------------------------------------------------------------------------
@@ -77,8 +169,6 @@ def is_inside_zone(zone_points, point):
 def find_available_cameras(max_index=5):
     """
     依序測試攝影機編號 0 ~ max_index，回傳「打得開」的編號清單。
-    這是新增的功能，week1~3 都是用 --source 命令列參數指定，
-    現在改成選單裡直接列出可用清單讓使用者選。
     """
     available = []
     for i in range(max_index + 1):
@@ -93,7 +183,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("寶寶不可以喔！－ 學步期幼童危險行為偵測系統")
-        self.resize(960, 720)
+        self.resize(1280, 760)
 
         # ---- 狀態變數（對應 week2/3 裡原本的 state 字典）----
         self.target_id = None
@@ -104,14 +194,16 @@ class MainWindow(QMainWindow):
         self.setting_target_mode = True  # True 時，點擊畫面 = 嘗試鎖定目標
         self._last_frame_size = None     # (frame_w, frame_h)，滑鼠座標換算要用
 
-        # ---- 新增：矩形框選警戒區 ----
+        # ---- 矩形框選警戒區 ----
         self.drawing_rect = False
         self.rect_start = None           # 影像座標
         self.rect_cur = None
 
-        # ---- 新增：鏡像 / 美肌 ----
+        # ---- 鏡像（美肌固定開啟，沒有開關）----
         self.mirror = True
-        self.beauty = True
+
+        # ---- 狀態燈 ----
+        self._alert_key = None
 
         # ---- YOLO 模型（只載入一次）----
         self.model = YOLO(MODEL_NAME)
@@ -125,20 +217,22 @@ class MainWindow(QMainWindow):
         self.video_label = QLabel("尚未開啟攝影機")
         self.video_label.setAlignment(Qt.AlignCenter)
         self.video_label.setMinimumSize(640, 480)
+        # Ignored：避免 setPixmap 之後 QLabel 的最小尺寸被撐大，視窗縮不回去
+        self.video_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.video_label.setStyleSheet(
+            "background: #111827; color: #9ca3af; font-size: 16px; border-radius: 12px;"
+        )
         self.video_label.mousePressEvent = self.on_video_click
         self.video_label.mouseMoveEvent = self.on_video_move
         self.video_label.mouseReleaseEvent = self.on_video_release
-
-        container = QWidget()
-        layout = QVBoxLayout(container)
-        layout.addWidget(self.video_label)
-        self.setCentralWidget(container)
 
         self.status = QStatusBar()
         self.setStatusBar(self.status)
         self.status.showMessage("就緒")
 
+        # 順序很重要：先建選單（建立所有 QAction），再建面板（按鈕要綁這些 QAction）
         self._build_menu()
+        self._build_central()
 
         # ---- 定時器：取代原本的 while True，持續讀取畫面、偵測、更新畫面 ----
         self.timer = QTimer(self)
@@ -146,7 +240,7 @@ class MainWindow(QMainWindow):
         self.timer.start(30)  # 約每 30ms 更新一次，接近 30fps
 
     # ------------------------------------------------------------------
-    # 選單列
+    # 選單列（跟上一版一樣，保留）
     # ------------------------------------------------------------------
     def _build_menu(self):
         menubar = self.menuBar()
@@ -163,17 +257,12 @@ class MainWindow(QMainWindow):
         select_camera_action.triggered.connect(self.on_select_camera)
         camera_menu.addAction(select_camera_action)
 
-        # 顯示選單（新增）
+        # 顯示選單
         view_menu = menubar.addMenu("顯示(&V)")
         self.mirror_action = QAction("鏡像畫面", self, checkable=True)
         self.mirror_action.setChecked(self.mirror)
         self.mirror_action.triggered.connect(self.on_toggle_mirror)
         view_menu.addAction(self.mirror_action)
-
-        self.beauty_action = QAction("美肌", self, checkable=True)
-        self.beauty_action.setChecked(self.beauty)
-        self.beauty_action.triggered.connect(self.on_toggle_beauty)
-        view_menu.addAction(self.beauty_action)
 
         # 目標選單
         target_menu = menubar.addMenu("目標(&T)")
@@ -182,9 +271,9 @@ class MainWindow(QMainWindow):
         self.set_target_action.triggered.connect(self.on_toggle_target_mode)
         target_menu.addAction(self.set_target_action)
 
-        clear_target_action = QAction("解除目標鎖定", self)
-        clear_target_action.triggered.connect(self.on_clear_target)
-        target_menu.addAction(clear_target_action)
+        self.clear_target_action = QAction("解除目標鎖定", self)
+        self.clear_target_action.triggered.connect(self.on_clear_target)
+        target_menu.addAction(self.clear_target_action)
 
         # 警戒區選單
         zone_menu = menubar.addMenu("警戒區(&Z)")
@@ -192,24 +281,210 @@ class MainWindow(QMainWindow):
         self.draw_zone_action.triggered.connect(self.on_toggle_draw_zone)
         zone_menu.addAction(self.draw_zone_action)
 
-        # 新增：矩形框選
         self.draw_rect_action = QAction("矩形框選警戒區", self, checkable=True)
         self.draw_rect_action.triggered.connect(self.on_toggle_draw_rect)
         zone_menu.addAction(self.draw_rect_action)
 
-        close_zone_action = QAction("封閉警戒區", self)
-        close_zone_action.triggered.connect(self.on_close_zone)
-        zone_menu.addAction(close_zone_action)
+        self.close_zone_action = QAction("封閉警戒區", self)
+        self.close_zone_action.triggered.connect(self.on_close_zone)
+        zone_menu.addAction(self.close_zone_action)
 
-        clear_zone_action = QAction("清除警戒區", self)
-        clear_zone_action.triggered.connect(self.on_clear_zone)
-        zone_menu.addAction(clear_zone_action)
+        self.clear_zone_action = QAction("清除警戒區", self)
+        self.clear_zone_action.triggered.connect(self.on_clear_zone)
+        zone_menu.addAction(self.clear_zone_action)
 
         # 說明選單
         help_menu = menubar.addMenu("說明(&H)")
         about_action = QAction("關於本系統", self)
         about_action.triggered.connect(self.on_about)
         help_menu.addAction(about_action)
+
+    # ------------------------------------------------------------------
+    # 中央區域：左邊畫面 + 右邊操作面板
+    # ------------------------------------------------------------------
+    def _make_button(self, text, action, checkable=False, name=None, tip=None):
+        """
+        建立一顆綁定到 QAction 的按鈕。
+        按鈕本身不做事，只是呼叫 action.trigger()，
+        所以邏輯全部走原本選單用的 handler，按鈕和選單不會各說各話。
+        """
+        btn = QPushButton(text)
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setMinimumHeight(36)
+        btn.setCheckable(checkable)
+        if name:
+            btn.setObjectName(name)
+        if tip:
+            btn.setToolTip(tip)
+        btn.clicked.connect(lambda _checked=False, a=action: a.trigger())
+        return btn
+
+    def _build_central(self):
+        panel = QWidget()
+        panel.setObjectName("panel")
+        panel.setStyleSheet(PANEL_STYLE)
+        panel_layout = QVBoxLayout(panel)
+        panel_layout.setContentsMargins(8, 8, 8, 8)
+        panel_layout.setSpacing(4)
+
+        # ---- 大型狀態燈 ----
+        self.alert_label = QLabel()
+        self.alert_label.setAlignment(Qt.AlignCenter)
+        self.alert_label.setWordWrap(True)
+        self.alert_label.setMinimumHeight(90)
+        panel_layout.addWidget(self.alert_label)
+
+        # ---- 目前模式提示 ----
+        self.mode_label = QLabel()
+        self.mode_label.setWordWrap(True)
+        self.mode_label.setStyleSheet(
+            "color: #1e3a8a; background: #eff6ff; border-radius: 8px;"
+            "padding: 6px 8px; font-size: 13px; font-weight: bold;"
+        )
+        panel_layout.addWidget(self.mode_label)
+
+        # ---- 目標 ----
+        target_box = QGroupBox("目標")
+        target_layout = QVBoxLayout(target_box)
+        self.btn_target = self._make_button(
+            "鎖定幼童（點選畫面）", self.set_target_action, checkable=True,
+            tip="開啟後，點擊畫面上的人框即可鎖定為目標",
+        )
+        self.btn_clear_target = self._make_button(
+            "解除鎖定", self.clear_target_action, name="danger"
+        )
+        target_layout.addWidget(self.btn_target)
+        target_layout.addWidget(self.btn_clear_target)
+        panel_layout.addWidget(target_box)
+
+        # ---- 警戒區 ----
+        zone_box = QGroupBox("警戒區")
+        zone_layout = QVBoxLayout(zone_box)
+        self.btn_rect = self._make_button(
+            "矩形框選（拖曳）", self.draw_rect_action, checkable=True,
+            tip="按住左鍵在畫面上拖曳，放開即完成",
+        )
+        self.btn_poly = self._make_button(
+            "多邊形（逐點點擊）", self.draw_zone_action, checkable=True,
+            tip="依序點擊各頂點，至少 3 點，完成後按「封閉區域」",
+        )
+        zone_layout.addWidget(self.btn_rect)
+        zone_layout.addWidget(self.btn_poly)
+        zone_row = QHBoxLayout()
+        self.btn_close_zone = self._make_button(
+            "封閉區域", self.close_zone_action, name="primary"
+        )
+        self.btn_clear_zone = self._make_button(
+            "清除", self.clear_zone_action, name="danger"
+        )
+        zone_row.addWidget(self.btn_close_zone)
+        zone_row.addWidget(self.btn_clear_zone)
+        zone_layout.addLayout(zone_row)
+        panel_layout.addWidget(zone_box)
+
+        # ---- 顯示 ----
+        view_box = QGroupBox("顯示")
+        view_layout = QHBoxLayout(view_box)
+        self.btn_mirror = self._make_button("鏡像畫面", self.mirror_action, checkable=True)
+        view_layout.addWidget(self.btn_mirror)
+        panel_layout.addWidget(view_box)
+
+        # ---- 攝影機 ----
+        cam_box = QGroupBox("攝影機")
+        cam_layout = QVBoxLayout(cam_box)
+        self.camera_combo = QComboBox()
+        self.camera_combo.addItem(f"攝影機 {self.camera_index}", self.camera_index)
+        self.camera_combo.activated.connect(self.on_camera_combo_activated)
+        self.btn_scan = QPushButton("重新掃描攝影機")
+        self.btn_scan.setCursor(Qt.PointingHandCursor)
+        self.btn_scan.setMinimumHeight(36)
+        self.btn_scan.clicked.connect(self.on_scan_cameras)
+        cam_layout.addWidget(self.camera_combo)
+        cam_layout.addWidget(self.btn_scan)
+        panel_layout.addWidget(cam_box)
+
+        panel_layout.addStretch(1)
+
+        # ---- 組合左右兩邊 ----
+        container = QWidget()
+        root = QHBoxLayout(container)
+        root.setContentsMargins(8, 8, 8, 8)
+        root.setSpacing(8)
+        # 面板放進捲動區：螢幕高度不夠時可以捲動，不會把按鈕和標題擠在一起
+        scroll = QScrollArea()
+        scroll.setWidget(panel)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        # 寬度不寫死：用 3:1 的比例分配，面板固定佔整體的 1/4，最小 260 避免字被擠壞
+        scroll.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
+        scroll.setMinimumWidth(260)
+        scroll.setStyleSheet("QScrollArea { background: #f8fafc; border: none; }")
+        root.addWidget(self.video_label, 3)
+        root.addWidget(scroll, 1)
+        self.setCentralWidget(container)
+
+        # 按鈕都建好之後，才把 action 的 toggled 訊號接到同步函式
+        # （不管是選單點的、按鈕點的、還是程式內部 setChecked，按鈕都會跟著更新）
+        for act in (
+            self.set_target_action,
+            self.draw_zone_action,
+            self.draw_rect_action,
+            self.mirror_action,
+        ):
+            act.toggled.connect(self._sync_buttons)
+
+        self._sync_buttons()
+        self._set_alert("idle")
+
+    def _sync_buttons(self, *_):
+        """讓按鈕的亮/暗狀態和 QAction 的勾選狀態一致，並更新「目前模式」提示。"""
+        pairs = [
+            (self.btn_target, self.set_target_action),
+            (self.btn_poly, self.draw_zone_action),
+            (self.btn_rect, self.draw_rect_action),
+            (self.btn_mirror, self.mirror_action),
+        ]
+        for btn, act in pairs:
+            btn.setChecked(act.isChecked())
+
+        if self.set_target_action.isChecked():
+            mode = "目前模式：鎖定目標\n點選畫面上的幼童"
+        elif self.draw_rect_action.isChecked():
+            mode = "目前模式：矩形框選\n在畫面上按住左鍵拖曳"
+        elif self.draw_zone_action.isChecked():
+            mode = "目前模式：多邊形\n逐點點擊，完成後按「封閉區域」"
+        else:
+            mode = "目前模式：待機"
+        self.mode_label.setText(mode)
+
+    # ------------------------------------------------------------------
+    # 大型狀態燈
+    # ------------------------------------------------------------------
+    def _set_alert(self, key):
+        if key == self._alert_key:
+            return  # 沒變就不要重設樣式，省效能
+        self._alert_key = key
+        text, bg, fg = ALERT_STYLES[key]
+        self.alert_label.setText(text)
+        self.alert_label.setStyleSheet(
+            f"background: {bg}; color: {fg}; border-radius: 14px;"
+            "padding: 8px; font-size: 22px; font-weight: bold;"
+        )
+
+    def _update_alert_indicator(self, target_found, target_in_zone):
+        if self.target_id is None:
+            key = "idle"
+        elif not self.zone_closed:
+            key = "nozone"
+        elif not target_found:
+            key = "lost"
+        elif target_in_zone:
+            # 用時間決定閃爍，每秒約 3 次，不受 FPS 影響
+            key = "danger_on" if int(time.monotonic() * 3) % 2 == 0 else "danger_off"
+        else:
+            key = "safe"
+        self._set_alert(key)
 
     # ------------------------------------------------------------------
     # 攝影機
@@ -241,7 +516,60 @@ class MainWindow(QMainWindow):
         )
         if ok and choice:
             if self.open_camera(int(choice)):
+                self._select_combo(int(choice))
                 self.status.showMessage(f"已切換至攝影機 {choice}", 3000)
+
+    def _select_combo(self, cam_index):
+        """把下拉選單選到指定的攝影機編號（沒有這個項目就先加進去）。"""
+        idx = self.camera_combo.findData(cam_index)
+        if idx < 0:
+            self.camera_combo.addItem(f"攝影機 {cam_index}", cam_index)
+            idx = self.camera_combo.findData(cam_index)
+        self.camera_combo.setCurrentIndex(idx)
+
+    def on_camera_combo_activated(self, idx):
+        """使用者從下拉選單選了另一支攝影機。"""
+        cam = self.camera_combo.itemData(idx)
+        if cam is None or cam == self.camera_index:
+            return
+        old = self.camera_index
+        if self.open_camera(cam):
+            # 不同攝影機的畫面座標不同，舊的目標與警戒區不再有意義
+            self.target_id = None
+            self.zone_points = []
+            self.zone_closed = False
+            self.status.showMessage(f"已切換至攝影機 {cam}，目標與警戒區已重置", 4000)
+        else:
+            # 打不開就退回原本那支
+            self.open_camera(old)
+            self._select_combo(old)
+
+    def on_scan_cameras(self):
+        """重新掃描可用攝影機。掃描前先釋放目前的攝影機，避免被自己佔用而掃不到。"""
+        self.timer.stop()
+        current = self.camera_index
+        if self.cap is not None:
+            self.cap.release()
+            self.cap = None
+
+        self.status.showMessage("掃描攝影機中...")
+        QApplication.processEvents()
+        available = find_available_cameras()
+
+        self.camera_combo.clear()
+        for i in available:
+            self.camera_combo.addItem(f"攝影機 {i}", i)
+
+        if available:
+            target = current if current in available else available[0]
+            self.open_camera(target)
+            self._select_combo(self.camera_index)
+            self.status.showMessage(f"找到 {len(available)} 支攝影機", 3000)
+        else:
+            QMessageBox.warning(self, "錯誤", "找不到可用的攝影機")
+            self.status.showMessage("找不到可用的攝影機", 3000)
+
+        self.timer.start(30)
 
     # ------------------------------------------------------------------
     # 顯示：鏡像 / 美肌
@@ -252,10 +580,6 @@ class MainWindow(QMainWindow):
         self.zone_points = []
         self.zone_closed = False
         self.status.showMessage("鏡像已" + ("開啟" if checked else "關閉") + "，警戒區已清除，請重新設定", 4000)
-
-    def on_toggle_beauty(self, checked):
-        self.beauty = checked
-        self.status.showMessage("美肌已" + ("開啟" if checked else "關閉"), 2000)
 
     def beautify(self, frame, strength=0.6):
         """保邊磨皮 + 稍微提亮。只用在顯示用的底圖，YOLO 偵測仍用原圖。"""
@@ -273,7 +597,6 @@ class MainWindow(QMainWindow):
             self.draw_zone_action.setChecked(False)
             self.drawing_zone = False
             self.draw_zone_action.setText("開始畫警戒區")
-            # 新增：同時退出矩形框選模式
             self.draw_rect_action.setChecked(False)
             self.drawing_rect = False
 
@@ -289,7 +612,6 @@ class MainWindow(QMainWindow):
         if checked:
             self.set_target_action.setChecked(False)
             self.setting_target_mode = False
-            # 新增：同時退出矩形框選模式
             self.draw_rect_action.setChecked(False)
             self.drawing_rect = False
             if self.zone_closed:
@@ -316,13 +638,12 @@ class MainWindow(QMainWindow):
         self.drawing_zone = False
         self.draw_zone_action.setChecked(False)
         self.draw_zone_action.setText("開始畫警戒區")
-        # 新增：一併取消矩形模式
+        # 一併取消矩形模式
         self.drawing_rect = False
         self.rect_start = self.rect_cur = None
         self.draw_rect_action.setChecked(False)
         self.status.showMessage("已清除警戒區", 3000)
 
-    # ---- 新增：矩形框選警戒區 ----
     def on_toggle_draw_rect(self, checked):
         self.drawing_rect = checked
         if checked:
@@ -348,14 +669,14 @@ class MainWindow(QMainWindow):
         )
 
     # ------------------------------------------------------------------
-    # 滑鼠點擊（畫面）－ 對應 week2/3 的 on_mouse_click
+    # 滑鼠事件（畫面）－ 對應 week2/3 的 on_mouse_click
     # ------------------------------------------------------------------
     def on_video_click(self, event):
         x, y = self._label_pos_to_frame_pos(event.pos().x(), event.pos().y())
         if x is None:
             return  # 點擊落在黑邊（letterbox）範圍，不是實際畫面上，忽略
 
-        # 新增：矩形框選模式 - 按下記錄起點
+        # 矩形框選模式 - 按下記錄起點
         if self.drawing_rect:
             self.rect_start = (x, y)
             self.rect_cur = (x, y)
@@ -376,14 +697,14 @@ class MainWindow(QMainWindow):
                     return
 
     def on_video_move(self, event):
-        """新增：拖曳中更新矩形的另一個角。"""
+        """拖曳中更新矩形的另一個角。"""
         if self.drawing_rect and self.rect_start is not None:
             x, y = self._label_pos_to_frame_pos(event.pos().x(), event.pos().y())
             if x is not None:
                 self.rect_cur = (x, y)
 
     def on_video_release(self, event):
-        """新增：放開滑鼠時，把矩形轉成 4 個頂點存進警戒區。"""
+        """放開滑鼠時，把矩形轉成 4 個頂點存進警戒區。"""
         if self.drawing_rect and self.rect_start is not None and self.rect_cur is not None:
             (x1, y1), (x2, y2) = self.rect_start, self.rect_cur
             left, right = min(x1, x2), max(x1, x2)
@@ -432,7 +753,7 @@ class MainWindow(QMainWindow):
         if not ok:
             return
 
-        # 新增：鏡像要在偵測之前翻，框、警戒區、滑鼠座標才會一致
+        # 鏡像要在偵測之前翻，框、警戒區、滑鼠座標才會一致
         if self.mirror:
             frame = cv2.flip(frame, 1)
 
@@ -446,8 +767,8 @@ class MainWindow(QMainWindow):
             verbose=False,
         )
 
-        # 新增：美肌只用在顯示底圖，偵測仍用原圖 frame
-        annotated = self.beautify(frame) if self.beauty else frame.copy()
+        # 美肌固定開啟，只用在顯示底圖，偵測仍用原圖 frame
+        annotated = self.beautify(frame)
         current_boxes = []
         target_in_zone = False
         target_found = False
@@ -482,13 +803,16 @@ class MainWindow(QMainWindow):
         self._draw_status_overlay(annotated, target_found, target_in_zone)
         self._show_frame(annotated)
 
+        # 更新右側面板的大型狀態燈
+        self._update_alert_indicator(target_found, target_in_zone)
+
         # TODO（下一階段）：target_in_zone 從 False -> True 且連續 3~5 幀成立時，
-        # 在這裡觸發本地預錄語音播放（例如用 playsound 或 pygame.mixer），
-        # 並可透過 self.status.showMessage(...) 或另開一個燈號 QLabel 顯示警報狀態。
+        # 在這裡觸發本地預錄語音播放（例如用 playsound 或 pygame.mixer）。
+        # 狀態燈已經會閃爍紅色，語音警報可以跟它共用 target_in_zone 這個判斷。
 
     def _draw_zone(self, annotated):
         """跟 week3 的 draw_zone() 邏輯相同，另外加上矩形拖曳預覽。"""
-        # 新增：拖曳中的預覽框（要放在 zone_points 判斷之前，因為此時 zone_points 是空的）
+        # 拖曳中的預覽框（要放在 zone_points 判斷之前，因為此時 zone_points 是空的）
         if self.drawing_rect and self.rect_start and self.rect_cur:
             cv2.rectangle(annotated, self.rect_start, self.rect_cur, COLOR_ZONE, 2)
 
@@ -506,7 +830,7 @@ class MainWindow(QMainWindow):
             cv2.circle(annotated, (px, py), 4, COLOR_ZONE, -1)
 
     def _draw_status_overlay(self, annotated, target_found, target_in_zone):
-        """畫面上方的文字狀態列，邏輯跟 week3 相同，只是文字內容一致地搬過來。"""
+        """畫面上方的文字狀態列，邏輯跟 week3 相同。"""
         if self.drawing_rect:
             mode_text = "Drag to draw rect zone"
         elif self.drawing_zone:
@@ -559,6 +883,9 @@ class MainWindow(QMainWindow):
 
 
 def main():
+    # 高解析度筆電（Windows 縮放 125%/150%）下，讓介面字體與按鈕跟著系統縮放
+    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
     app = QApplication(sys.argv)
     window = MainWindow()
     window.show()
