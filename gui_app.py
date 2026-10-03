@@ -11,6 +11,9 @@ PyQt5 圖形介面整合版 － 操作者面板版（選單列保留 + 右側按
     在選單點「鏡像」，面板上的鏡像按鈕也會跟著亮起來，反之亦然。
   - 新增：大型狀態燈（待機 / 安全 / 目標遺失 / 危險閃爍）、目前模式提示、
     攝影機下拉選單。美肌固定開啟（沒有開關）。
+  - 語音警報：幼童（目標）進入警戒區時，自動播放預錄的媽媽語音檔，主動介入勸阻。
+    語音檔放在程式旁邊命名為 mom_voice.wav（或 .mp3）會自動載入，
+    也可以在面板「語音警報 → 選擇語音檔」自行選擇，下次開啟會記住。
 
 安裝需求：
   pip install PyQt5 opencv-python ultralytics numpy
@@ -19,6 +22,7 @@ PyQt5 圖形介面整合版 － 操作者面板版（選單列保留 + 右側按
   py gui_app_panel.py
 """
 
+import os
 import sys
 import time
 
@@ -26,12 +30,14 @@ import cv2
 import numpy as np
 from ultralytics import YOLO
 
-from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtCore import QSettings, Qt, QTimer, QUrl
 from PyQt5.QtGui import QImage, QPixmap
+from PyQt5.QtMultimedia import QMediaContent, QMediaPlayer
 from PyQt5.QtWidgets import (
     QAction,
     QApplication,
     QComboBox,
+    QFileDialog,
     QFrame,
     QGroupBox,
     QHBoxLayout,
@@ -42,6 +48,7 @@ from PyQt5.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSlider,
     QStatusBar,
     QVBoxLayout,
     QWidget,
@@ -56,6 +63,12 @@ COLOR_ZONE = (0, 255, 255)      # 黃色：警戒區邊線
 COLOR_FOOT = (255, 0, 255)      # 洋紅色：腳點標記
 
 MODEL_NAME = "yolo11n.pt"
+
+# ---- 語音警報參數（可依實測調整）----
+ALERT_ENTER_FRAMES = 4        # 連續幾幀都在警戒區內，才觸發語音（避免單幀誤判）
+ALERT_LEAVE_FRAMES = 10       # 連續幾幀都不在警戒區，才算「真的離開」（避免邊界抖動重複觸發）
+ALERT_REPLAY_SECONDS = 6.0    # 小孩一直待在警戒區時，兩次語音開始播放之間的最短間隔
+DEFAULT_AUDIO_NAMES = ("mom_voice.wav", "mom_voice.mp3")
 
 # ---------------------------------------------------------------------------
 # 操作面板的樣式（Qt 的 CSS，顏色是一般 RGB 十六進位，不是 OpenCV 的 BGR）
@@ -205,6 +218,16 @@ class MainWindow(QMainWindow):
         # ---- 狀態燈 ----
         self._alert_key = None
 
+        # ---- 語音警報 ----
+        self._in_zone_frames = 0      # 目標連續在警戒區內的幀數
+        self._out_zone_frames = 0     # 目標連續不在警戒區的幀數
+        self._last_voice_time = 0.0   # 上一次開始播放的時間
+        self.audio_path = None
+        self.settings = QSettings("BaoBao", "GuiApp")  # 記住上次選的語音檔
+        self.player = QMediaPlayer(self)
+        self.player.setVolume(80)
+        self.player.error.connect(self._on_player_error)
+
         # ---- YOLO 模型（只載入一次）----
         self.model = YOLO(MODEL_NAME)
 
@@ -233,6 +256,7 @@ class MainWindow(QMainWindow):
         # 順序很重要：先建選單（建立所有 QAction），再建面板（按鈕要綁這些 QAction）
         self._build_menu()
         self._build_central()
+        self._load_saved_audio()
 
         # ---- 定時器：取代原本的 while True，持續讀取畫面、偵測、更新畫面 ----
         self.timer = QTimer(self)
@@ -292,6 +316,21 @@ class MainWindow(QMainWindow):
         self.clear_zone_action = QAction("清除警戒區", self)
         self.clear_zone_action.triggered.connect(self.on_clear_zone)
         zone_menu.addAction(self.clear_zone_action)
+
+        # 語音警報選單
+        alarm_menu = menubar.addMenu("語音警報(&A)")
+        self.alarm_enable_action = QAction("啟用語音警報", self, checkable=True)
+        self.alarm_enable_action.setChecked(True)
+        self.alarm_enable_action.triggered.connect(self.on_toggle_alarm)
+        alarm_menu.addAction(self.alarm_enable_action)
+
+        self.choose_audio_action = QAction("選擇語音檔...", self)
+        self.choose_audio_action.triggered.connect(self.on_choose_audio)
+        alarm_menu.addAction(self.choose_audio_action)
+
+        self.test_audio_action = QAction("試播語音", self)
+        self.test_audio_action.triggered.connect(self.on_test_audio)
+        alarm_menu.addAction(self.test_audio_action)
 
         # 說明選單
         help_menu = menubar.addMenu("說明(&H)")
@@ -389,6 +428,36 @@ class MainWindow(QMainWindow):
         view_layout.addWidget(self.btn_mirror)
         panel_layout.addWidget(view_box)
 
+        # ---- 語音警報 ----
+        voice_box = QGroupBox("語音警報")
+        voice_layout = QVBoxLayout(voice_box)
+        self.btn_alarm = self._make_button(
+            "啟用語音警報", self.alarm_enable_action, checkable=True,
+            tip="幼童進入警戒區時，自動播放預錄的媽媽語音",
+        )
+        voice_layout.addWidget(self.btn_alarm)
+        self.audio_label = QLabel("語音檔：未設定")
+        self.audio_label.setWordWrap(True)
+        self.audio_label.setStyleSheet("color: #475569; font-size: 12px;")
+        voice_layout.addWidget(self.audio_label)
+        voice_row = QHBoxLayout()
+        self.btn_choose_audio = self._make_button("選擇語音檔", self.choose_audio_action)
+        self.btn_test_audio = self._make_button("試播", self.test_audio_action)
+        voice_row.addWidget(self.btn_choose_audio, 2)
+        voice_row.addWidget(self.btn_test_audio, 1)
+        voice_layout.addLayout(voice_row)
+        volume_row = QHBoxLayout()
+        volume_label = QLabel("音量")
+        volume_label.setStyleSheet("color: #0f172a; font-size: 13px; font-weight: bold;")
+        self.volume_slider = QSlider(Qt.Horizontal)
+        self.volume_slider.setRange(0, 100)
+        self.volume_slider.setValue(self.player.volume())
+        self.volume_slider.valueChanged.connect(self.player.setVolume)
+        volume_row.addWidget(volume_label)
+        volume_row.addWidget(self.volume_slider, 1)
+        voice_layout.addLayout(volume_row)
+        panel_layout.addWidget(voice_box)
+
         # ---- 攝影機 ----
         cam_box = QGroupBox("攝影機")
         cam_layout = QVBoxLayout(cam_box)
@@ -431,6 +500,7 @@ class MainWindow(QMainWindow):
             self.draw_zone_action,
             self.draw_rect_action,
             self.mirror_action,
+            self.alarm_enable_action,
         ):
             act.toggled.connect(self._sync_buttons)
 
@@ -444,6 +514,7 @@ class MainWindow(QMainWindow):
             (self.btn_poly, self.draw_zone_action),
             (self.btn_rect, self.draw_rect_action),
             (self.btn_mirror, self.mirror_action),
+            (self.btn_alarm, self.alarm_enable_action),
         ]
         for btn, act in pairs:
             btn.setChecked(act.isChecked())
@@ -744,6 +815,86 @@ class MainWindow(QMainWindow):
         return None, None
 
     # ------------------------------------------------------------------
+    # 語音警報：幼童進入警戒區 -> 播放媽媽預錄語音
+    # ------------------------------------------------------------------
+    def on_toggle_alarm(self, checked):
+        if not checked:
+            self.player.stop()
+        self.status.showMessage("語音警報已" + ("啟用" if checked else "停用"), 3000)
+
+    def on_choose_audio(self):
+        start_dir = os.path.dirname(self.audio_path) if self.audio_path else ""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "選擇語音檔", start_dir,
+            "音訊檔 (*.wav *.mp3 *.m4a *.ogg);;所有檔案 (*)",
+        )
+        if path and self._set_audio(path):
+            self.status.showMessage(f"已設定語音檔：{os.path.basename(path)}", 3000)
+
+    def _set_audio(self, path):
+        if not os.path.isfile(path):
+            return False
+        self.audio_path = path
+        self.player.setMedia(QMediaContent(QUrl.fromLocalFile(os.path.abspath(path))))
+        self.audio_label.setText(f"語音檔：{os.path.basename(path)}")
+        self.settings.setValue("audio_path", path)
+        return True
+
+    def _load_saved_audio(self):
+        """啟動時：先找上次選的語音檔，沒有再找程式旁邊的 mom_voice.wav / .mp3。"""
+        saved = self.settings.value("audio_path", "")
+        if saved and self._set_audio(str(saved)):
+            return
+        base = os.path.dirname(os.path.abspath(__file__))
+        for name in DEFAULT_AUDIO_NAMES:
+            if self._set_audio(os.path.join(base, name)):
+                return
+
+    def on_test_audio(self):
+        self._play_voice()
+
+    def _play_voice(self):
+        # 不論成功與否都記錄時間，避免沒有語音檔時每一幀都跳出提示
+        self._last_voice_time = time.monotonic()
+        if self.audio_path is None:
+            self.status.showMessage("尚未設定語音檔，無法播放（請按「選擇語音檔」）", 4000)
+            return False
+        self.player.stop()
+        self.player.setPosition(0)
+        self.player.play()
+        return True
+
+    def _on_player_error(self, *_):
+        self.status.showMessage(f"語音播放失敗：{self.player.errorString()}", 8000)
+
+    def _check_voice_alert(self, target_in_zone):
+        """
+        每一幀呼叫一次。規則：
+          1. 目標連續 ALERT_ENTER_FRAMES 幀都在警戒區內，才觸發（防單幀誤判）
+          2. 語音正在播放時不重疊播放
+          3. 小孩一直待在警戒區 -> 每隔 ALERT_REPLAY_SECONDS 秒再播一次
+          4. 目標連續 ALERT_LEAVE_FRAMES 幀不在警戒區，才算離開，計數歸零
+        """
+        if target_in_zone:
+            self._in_zone_frames += 1
+            self._out_zone_frames = 0
+        else:
+            self._out_zone_frames += 1
+            if self._out_zone_frames >= ALERT_LEAVE_FRAMES:
+                self._in_zone_frames = 0
+            return
+
+        if not self.alarm_enable_action.isChecked():
+            return
+        if self._in_zone_frames < ALERT_ENTER_FRAMES:
+            return
+        if self.player.state() == QMediaPlayer.PlayingState:
+            return
+        if time.monotonic() - self._last_voice_time < ALERT_REPLAY_SECONDS:
+            return
+        self._play_voice()
+
+    # ------------------------------------------------------------------
     # 主要偵測迴圈（由 QTimer 觸發，取代 week1~3 的 while True）
     # ------------------------------------------------------------------
     def update_frame(self):
@@ -806,9 +957,8 @@ class MainWindow(QMainWindow):
         # 更新右側面板的大型狀態燈
         self._update_alert_indicator(target_found, target_in_zone)
 
-        # TODO（下一階段）：target_in_zone 從 False -> True 且連續 3~5 幀成立時，
-        # 在這裡觸發本地預錄語音播放（例如用 playsound 或 pygame.mixer）。
-        # 狀態燈已經會閃爍紅色，語音警報可以跟它共用 target_in_zone 這個判斷。
+        # 語音警報：幼童進入警戒區 -> 播放媽媽預錄語音
+        self._check_voice_alert(target_in_zone)
 
     def _draw_zone(self, annotated):
         """跟 week3 的 draw_zone() 邏輯相同，另外加上矩形拖曳預覽。"""
@@ -877,6 +1027,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         """視窗關閉時記得釋放攝影機，跟 week1~3 結尾的 cap.release() 對應。"""
         self.timer.stop()
+        self.player.stop()
         if self.cap is not None:
             self.cap.release()
         event.accept()
