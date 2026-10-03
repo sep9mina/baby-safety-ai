@@ -19,7 +19,8 @@ PyQt5 圖形介面整合版（持續整合中的競賽主程式）
 操作（原本的鍵盤快捷鍵，現在都在選單列裡）：
   相機(C)  -> 選擇攝影機...              （原本沒有，新增功能）
   目標(T)  -> 設定目標模式 / 解除目標鎖定  （原本滑鼠點擊 / 按 r）
-  警戒區(Z) -> 開始畫警戒區 / 封閉警戒區 / 清除警戒區  （原本按 d / c / x）
+  警戒區(Z) -> 開始畫警戒區 / 矩形框選警戒區 / 封閉警戒區 / 清除警戒區
+  顯示(V)  -> 鏡像畫面 / 美肌
   檔案(F)  -> 離開程式                   （原本按 q）
 """
 
@@ -103,6 +104,15 @@ class MainWindow(QMainWindow):
         self.setting_target_mode = True  # True 時，點擊畫面 = 嘗試鎖定目標
         self._last_frame_size = None     # (frame_w, frame_h)，滑鼠座標換算要用
 
+        # ---- 新增：矩形框選警戒區 ----
+        self.drawing_rect = False
+        self.rect_start = None           # 影像座標
+        self.rect_cur = None
+
+        # ---- 新增：鏡像 / 美肌 ----
+        self.mirror = True
+        self.beauty = True
+
         # ---- YOLO 模型（只載入一次）----
         self.model = YOLO(MODEL_NAME)
 
@@ -116,6 +126,8 @@ class MainWindow(QMainWindow):
         self.video_label.setAlignment(Qt.AlignCenter)
         self.video_label.setMinimumSize(640, 480)
         self.video_label.mousePressEvent = self.on_video_click
+        self.video_label.mouseMoveEvent = self.on_video_move
+        self.video_label.mouseReleaseEvent = self.on_video_release
 
         container = QWidget()
         layout = QVBoxLayout(container)
@@ -151,6 +163,18 @@ class MainWindow(QMainWindow):
         select_camera_action.triggered.connect(self.on_select_camera)
         camera_menu.addAction(select_camera_action)
 
+        # 顯示選單（新增）
+        view_menu = menubar.addMenu("顯示(&V)")
+        self.mirror_action = QAction("鏡像畫面", self, checkable=True)
+        self.mirror_action.setChecked(self.mirror)
+        self.mirror_action.triggered.connect(self.on_toggle_mirror)
+        view_menu.addAction(self.mirror_action)
+
+        self.beauty_action = QAction("美肌", self, checkable=True)
+        self.beauty_action.setChecked(self.beauty)
+        self.beauty_action.triggered.connect(self.on_toggle_beauty)
+        view_menu.addAction(self.beauty_action)
+
         # 目標選單
         target_menu = menubar.addMenu("目標(&T)")
         self.set_target_action = QAction("設定目標模式（點擊畫面鎖定幼童）", self, checkable=True)
@@ -167,6 +191,11 @@ class MainWindow(QMainWindow):
         self.draw_zone_action = QAction("開始畫警戒區", self, checkable=True)
         self.draw_zone_action.triggered.connect(self.on_toggle_draw_zone)
         zone_menu.addAction(self.draw_zone_action)
+
+        # 新增：矩形框選
+        self.draw_rect_action = QAction("矩形框選警戒區", self, checkable=True)
+        self.draw_rect_action.triggered.connect(self.on_toggle_draw_rect)
+        zone_menu.addAction(self.draw_rect_action)
 
         close_zone_action = QAction("封閉警戒區", self)
         close_zone_action.triggered.connect(self.on_close_zone)
@@ -215,6 +244,26 @@ class MainWindow(QMainWindow):
                 self.status.showMessage(f"已切換至攝影機 {choice}", 3000)
 
     # ------------------------------------------------------------------
+    # 顯示：鏡像 / 美肌
+    # ------------------------------------------------------------------
+    def on_toggle_mirror(self, checked):
+        self.mirror = checked
+        # 翻轉後座標系整個左右顛倒，舊的警戒區位置會不對，所以清掉
+        self.zone_points = []
+        self.zone_closed = False
+        self.status.showMessage("鏡像已" + ("開啟" if checked else "關閉") + "，警戒區已清除，請重新設定", 4000)
+
+    def on_toggle_beauty(self, checked):
+        self.beauty = checked
+        self.status.showMessage("美肌已" + ("開啟" if checked else "關閉"), 2000)
+
+    def beautify(self, frame, strength=0.6):
+        """保邊磨皮 + 稍微提亮。只用在顯示用的底圖，YOLO 偵測仍用原圖。"""
+        smooth = cv2.bilateralFilter(frame, 9, 50, 50)
+        out = cv2.addWeighted(smooth, strength, frame, 1 - strength, 0)
+        return cv2.convertScaleAbs(out, alpha=1.0, beta=8)
+
+    # ------------------------------------------------------------------
     # 目標鎖定
     # ------------------------------------------------------------------
     def on_toggle_target_mode(self, checked):
@@ -224,6 +273,9 @@ class MainWindow(QMainWindow):
             self.draw_zone_action.setChecked(False)
             self.drawing_zone = False
             self.draw_zone_action.setText("開始畫警戒區")
+            # 新增：同時退出矩形框選模式
+            self.draw_rect_action.setChecked(False)
+            self.drawing_rect = False
 
     def on_clear_target(self):
         self.target_id = None
@@ -237,6 +289,9 @@ class MainWindow(QMainWindow):
         if checked:
             self.set_target_action.setChecked(False)
             self.setting_target_mode = False
+            # 新增：同時退出矩形框選模式
+            self.draw_rect_action.setChecked(False)
+            self.drawing_rect = False
             if self.zone_closed:
                 # 重新進入畫區模式，視為要畫一個新警戒區，先清掉舊的
                 self.zone_points = []
@@ -261,7 +316,27 @@ class MainWindow(QMainWindow):
         self.drawing_zone = False
         self.draw_zone_action.setChecked(False)
         self.draw_zone_action.setText("開始畫警戒區")
+        # 新增：一併取消矩形模式
+        self.drawing_rect = False
+        self.rect_start = self.rect_cur = None
+        self.draw_rect_action.setChecked(False)
         self.status.showMessage("已清除警戒區", 3000)
+
+    # ---- 新增：矩形框選警戒區 ----
+    def on_toggle_draw_rect(self, checked):
+        self.drawing_rect = checked
+        if checked:
+            # 跟其他模式互斥
+            self.set_target_action.setChecked(False)
+            self.setting_target_mode = False
+            self.draw_zone_action.setChecked(False)
+            self.drawing_zone = False
+            self.draw_zone_action.setText("開始畫警戒區")
+            self.zone_points = []
+            self.zone_closed = False
+            self.status.showMessage("請在畫面上按住左鍵拖曳框出警戒區", 3000)
+        else:
+            self.rect_start = self.rect_cur = None
 
     def on_about(self):
         QMessageBox.information(
@@ -280,6 +355,12 @@ class MainWindow(QMainWindow):
         if x is None:
             return  # 點擊落在黑邊（letterbox）範圍，不是實際畫面上，忽略
 
+        # 新增：矩形框選模式 - 按下記錄起點
+        if self.drawing_rect:
+            self.rect_start = (x, y)
+            self.rect_cur = (x, y)
+            return
+
         if self.drawing_zone:
             self.zone_points.append((x, y))
             self.status.showMessage(
@@ -293,6 +374,29 @@ class MainWindow(QMainWindow):
                     self.target_id = track_id
                     self.status.showMessage(f"已鎖定目標 ID {track_id}", 2000)
                     return
+
+    def on_video_move(self, event):
+        """新增：拖曳中更新矩形的另一個角。"""
+        if self.drawing_rect and self.rect_start is not None:
+            x, y = self._label_pos_to_frame_pos(event.pos().x(), event.pos().y())
+            if x is not None:
+                self.rect_cur = (x, y)
+
+    def on_video_release(self, event):
+        """新增：放開滑鼠時，把矩形轉成 4 個頂點存進警戒區。"""
+        if self.drawing_rect and self.rect_start is not None and self.rect_cur is not None:
+            (x1, y1), (x2, y2) = self.rect_start, self.rect_cur
+            left, right = min(x1, x2), max(x1, x2)
+            top, bottom = min(y1, y2), max(y1, y2)
+            if right - left > 10 and bottom - top > 10:
+                self.zone_points = [(left, top), (right, top), (right, bottom), (left, bottom)]
+                self.zone_closed = True
+                self.status.showMessage("矩形警戒區已設定", 3000)
+            else:
+                self.status.showMessage("框太小，已取消", 3000)
+            self.rect_start = self.rect_cur = None
+            self.drawing_rect = False
+            self.draw_rect_action.setChecked(False)
 
     def _label_pos_to_frame_pos(self, lx, ly):
         """
@@ -328,6 +432,10 @@ class MainWindow(QMainWindow):
         if not ok:
             return
 
+        # 新增：鏡像要在偵測之前翻，框、警戒區、滑鼠座標才會一致
+        if self.mirror:
+            frame = cv2.flip(frame, 1)
+
         self._last_frame_size = (frame.shape[1], frame.shape[0])
 
         results = self.model.track(
@@ -338,7 +446,8 @@ class MainWindow(QMainWindow):
             verbose=False,
         )
 
-        annotated = frame.copy()
+        # 新增：美肌只用在顯示底圖，偵測仍用原圖 frame
+        annotated = self.beautify(frame) if self.beauty else frame.copy()
         current_boxes = []
         target_in_zone = False
         target_found = False
@@ -378,7 +487,11 @@ class MainWindow(QMainWindow):
         # 並可透過 self.status.showMessage(...) 或另開一個燈號 QLabel 顯示警報狀態。
 
     def _draw_zone(self, annotated):
-        """跟 week3 的 draw_zone() 邏輯相同。"""
+        """跟 week3 的 draw_zone() 邏輯相同，另外加上矩形拖曳預覽。"""
+        # 新增：拖曳中的預覽框（要放在 zone_points 判斷之前，因為此時 zone_points 是空的）
+        if self.drawing_rect and self.rect_start and self.rect_cur:
+            cv2.rectangle(annotated, self.rect_start, self.rect_cur, COLOR_ZONE, 2)
+
         if not self.zone_points:
             return
         pts = np.array(self.zone_points, dtype=np.int32)
@@ -394,7 +507,9 @@ class MainWindow(QMainWindow):
 
     def _draw_status_overlay(self, annotated, target_found, target_in_zone):
         """畫面上方的文字狀態列，邏輯跟 week3 相同，只是文字內容一致地搬過來。"""
-        if self.drawing_zone:
+        if self.drawing_rect:
+            mode_text = "Drag to draw rect zone"
+        elif self.drawing_zone:
             mode_text = f"Drawing zone... points={len(self.zone_points)}"
         elif self.zone_closed:
             mode_text = "Zone ready"
