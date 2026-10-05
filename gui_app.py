@@ -67,7 +67,7 @@ MODEL_NAME = "yolo11n.pt"
 # ---- 語音警報參數（可依實測調整）----
 ALERT_ENTER_FRAMES = 4        # 連續幾幀都在警戒區內，才觸發語音（避免單幀誤判）
 ALERT_LEAVE_FRAMES = 10       # 連續幾幀都不在警戒區，才算「真的離開」（避免邊界抖動重複觸發）
-ALERT_REPLAY_SECONDS = 6.0    # 小孩一直待在警戒區時，兩次語音開始播放之間的最短間隔
+ALERT_REPLAY_SECONDS = 2.0    # 小孩一直待在警戒區時，兩次語音開始播放之間的最短間隔
 DEFAULT_AUDIO_NAMES = ("mom_voice.wav", "mom_voice.mp3")
 
 # ---------------------------------------------------------------------------
@@ -161,7 +161,7 @@ ALERT_STYLES = {
 
 
 # ---------------------------------------------------------------------------
-# 這幾個函式跟 week3_zone_alert.py 完全一樣，直接搬過來重用
+# 這幾個函式跟 week3_zone_alert.py 一樣，直接搬過來用
 # ---------------------------------------------------------------------------
 def get_foot_point(x1, y1, x2, y2):
     """算「腳點」座標：框框正下方的中點。"""
@@ -195,7 +195,7 @@ def find_available_cameras(max_index=5):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("寶寶不可以喔！－ 學步期幼童危險行為偵測系統")
+        self.setWindowTitle("寶寶不可以喔！幼童危險區域邊緣視覺偵測與主動干預系統")
         self.resize(1280, 760)
 
         # ---- 狀態變數（對應 week2/3 裡原本的 state 字典）----
@@ -735,7 +735,7 @@ class MainWindow(QMainWindow):
             self,
             "關於",
             "「寶寶不可以喔！」\n"
-            "主動式學步期幼童危險行為辨識與雙向即時警示系統\n\n"
+            "幼童危險區域邊緣視覺偵測與主動干預系統\n\n"
             "萬潤2026創新創意競賽－大專組－工程學院",
         )
 
