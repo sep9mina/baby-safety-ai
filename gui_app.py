@@ -232,7 +232,14 @@ class MainWindow(QMainWindow):
         self.model = YOLO(MODEL_NAME)
 
         # ---- 攝影機 ----
-        self.camera_index = 0
+        default_src = 0
+        if "--source" in sys.argv:
+            idx = sys.argv.index("--source")
+            if idx + 1 < len(sys.argv):
+                arg_val = sys.argv[idx + 1]
+                default_src = int(arg_val) if arg_val.isdigit() else arg_val
+
+        self.camera_index = default_src
         self.cap = None
         self.open_camera(self.camera_index)
 
@@ -563,33 +570,58 @@ class MainWindow(QMainWindow):
     def open_camera(self, index):
         if self.cap is not None:
             self.cap.release()
-        self.cap = cv2.VideoCapture(index)
+        
+        # 如果是數字字串就轉 int，如果是網址就保持字串
+        src = int(index) if isinstance(index, str) and index.isdigit() else index
+        self.cap = cv2.VideoCapture(src)
+        
+        # 縮減緩衝區以防串流延遲
+        if isinstance(src, str) and (src.startswith("http") or src.startswith("rtsp")):
+            self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
         if not self.cap.isOpened():
-            QMessageBox.warning(self, "錯誤", f"無法開啟攝影機 {index}")
+            QMessageBox.warning(self, "錯誤", f"無法開啟影像來源：{index}")
             return False
         self.camera_index = index
         return True
 
     def on_select_camera(self):
         available = find_available_cameras()
-        if not available:
-            QMessageBox.warning(self, "錯誤", "找不到可用的攝影機")
-            return
-        items = [str(i) for i in available]
-        current = str(self.camera_index) if self.camera_index in available else items[0]
+        # 把實體攝影機編號列出來，並在最後加上「輸入 IP 串流網址」的選項
+        items = [f"實體攝影機 {i}" for i in available]
+        items.append("輸入 IP 串流網址...")
+
         choice, ok = QInputDialog.getItem(
             self,
-            "選擇攝影機",
-            "偵測到以下可用攝影機，請選擇：",
+            "選擇影像來源",
+            "請選擇實體攝影機或輸入網路串流：",
             items,
-            items.index(current) if current in items else 0,
+            0,
             False,
         )
-        if ok and choice:
-            if self.open_camera(int(choice)):
-                self._select_combo(int(choice))
-                self.status.showMessage(f"已切換至攝影機 {choice}", 3000)
+        if not ok or not choice:
+            return
 
+        if choice == "輸入 IP 串流網址...":
+            # 彈出文字輸入框讓使用者貼網址
+            url, ok_input = QInputDialog.getText(
+                self,
+                "輸入 IP 網址",
+                "請輸入 RTSP 或 HTTP 串流網址：",
+                text="http://" if not isinstance(self.camera_index, str) else str(self.camera_index),
+            )
+            if ok_input and url.strip():
+                target = url.strip()
+                if self.open_camera(target):
+                    self._select_combo(target)
+                    self.status.showMessage(f"已連線至網路串流：{target}", 3000)
+        else:
+            # 取出選擇的實體攝影機編號（例如 "實體攝影機 0" -> 0）
+            cam_idx = int(choice.split()[-1])
+            if self.open_camera(cam_idx):
+                self._select_combo(cam_idx)
+                self.status.showMessage(f"已切換至攝影機 {cam_idx}", 3000)
+   
     def _select_combo(self, cam_index):
         """把下拉選單選到指定的攝影機編號（沒有這個項目就先加進去）。"""
         idx = self.camera_combo.findData(cam_index)
@@ -1044,4 +1076,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main() 
