@@ -11,7 +11,9 @@ PyQt5 圖形介面整合版 － 操作者面板版 + 目標顏色特徵自動重
 
 import os
 import sys
+import threading
 import time
+import requests
 
 import cv2
 import numpy as np
@@ -55,6 +57,49 @@ ALERT_ENTER_FRAMES = 4          # 連續幾幀在警戒區內才觸發語音
 ALERT_LEAVE_FRAMES = 10         # 連續幾幀不在警戒區才算離開
 ALERT_REPLAY_SECONDS = 2.0      # 重複播放間隔
 DEFAULT_AUDIO_NAMES = ("mom_voice.wav", "mom_voice.mp3")
+
+# ---------------------------------------------------------------------------
+# 家長端 Discord 推播模組
+# ---------------------------------------------------------------------------
+# 請將下方的網址替換為你的 Webhook 網址
+DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/1557385801170559076/MUWJ4qb4wzEyAyrr9KsT_QIFDzsv2psQu2vUCYro1axcxTWv7Xzo8DoFn4XFPd2HQQCV"
+DISCORD_NOTIFY_COOLDOWN = 15.0  # 兩次發送給家長的最短間隔（秒），避免洗版
+_last_discord_notify_time = 0.0
+
+
+def _discord_worker(img_path, child_id):
+  """在背景執行緒中傳送，保證主畫面完全不掉幀。"""
+  try:
+    payload = {
+        "content": (
+            f"🚨 **【即時危險警報】**\n偵測到幼童（ID: {child_id}）已進入危險警戒區！請立即確認現場狀況！"
+        )
+    }
+    with open(img_path, "rb") as f:
+      files = {"file": (os.path.basename(img_path), f, "image/jpeg")}
+      requests.post(DISCORD_WEBHOOK_URL, data=payload, files=files, timeout=5)
+    print(f"[通知成功] 已發送即時危險截圖至 Discord (幼童 ID: {child_id})")
+  except Exception as e:
+    print(f"⚠️ [通知失敗] 無法連線至 Discord: {e}")
+
+
+def send_parent_alert(frame, child_id):
+  """觸發推播：儲存標記當下的現場截圖並啟動背景發送。"""
+  global _last_discord_notify_time
+  now = time.monotonic()
+  if now - _last_discord_notify_time < DISCORD_NOTIFY_COOLDOWN:
+    return
+
+  _last_discord_notify_time = now
+  os.makedirs("snapshots", exist_ok=True)
+  img_filename = f"snapshots/alert_{int(time.time())}_child{child_id}.jpg"
+  cv2.imwrite(img_filename, frame)
+
+  # 開啟背景執行緒發送
+  t = threading.Thread(
+      target=_discord_worker, args=(img_filename, child_id), daemon=True
+  )
+  t.start()
 
 # ---- Re-ID 顏色比對門檻 ----
 REID_SIMILARITY_THRESHOLD = 0.45  # 相似度高於此值（滿分 1.0）自動綁定
@@ -842,8 +887,19 @@ class MainWindow(QMainWindow):
         self._draw_status_overlay(annotated, target_found, target_in_zone)
         self._show_frame(annotated)
 
+        # 更新右側面板的大型狀態燈
         self._update_alert_indicator(target_found, target_in_zone)
+
+        # 語音警報：幼童進入警戒區 -> 播放媽媽預錄語音
         self._check_voice_alert(target_in_zone)
+
+        # ---- 家長推播：目標在警戒區且語音已達觸發條件時，背景發送 Discord 截圖 ----
+        if (
+            target_in_zone
+            and target_found
+            and self._in_zone_frames >= ALERT_ENTER_FRAMES
+        ):
+          send_parent_alert(annotated, self.target_id)
 
     def _draw_zone(self, annotated):
         if self.drawing_rect and self.rect_start and self.rect_cur:
