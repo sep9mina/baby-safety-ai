@@ -85,5 +85,6 @@
 ### 八、競賽與專案展示
 
 ##### 本專案參與 2026 萬潤創新創意競賽，透過程式實作、系統整合與情境測試，探索電腦視覺技術應用於幼童居家安全監測的可行性。
-<img width="3179" height="4494" alt="A42" src="https://github.com/user-attachments/assets/e89687df-a0e1-41b7-a3eb-4f493dc1b109" />
+<img width="3179" height="4494" alt="A42" src="https://github.com/user-attachments/assets/7d1f1561-bb8a-42ba-9c44-6e1c343968a0" />
+
 
