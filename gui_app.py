@@ -296,8 +296,11 @@ class MainWindow(QMainWindow):
         self.discord_label = QLabel()
         self.status.addPermanentWidget(self.discord_label)
         self._apply_discord_url(str(self.settings.value("discord_url", "")))
+        self.demo_label = QLabel()
+        self.status.addPermanentWidget(self.demo_label)
 
         self._build_menu()
+        self._update_demo_label()
         self._build_central()
         self._load_saved_audio()
 
@@ -331,8 +334,8 @@ class MainWindow(QMainWindow):
         target_menu.addAction(self.set_target_action)
 
         self.demo_mode_action = QAction("展示模式（可鎖定任何物體，用娃娃代替幼童）", self, checkable=True)
-        self.demo_mode_action.triggered.connect(
-            lambda on: self.status.showMessage("展示模式開啟：點選娃娃即可鎖定" if on else "展示模式關閉：只偵測人", 3000))
+        self.demo_mode_action.setChecked(self.settings.value("demo_mode", "false") == "true")
+        self.demo_mode_action.triggered.connect(self.on_toggle_demo_mode)
         target_menu.addAction(self.demo_mode_action)
 
         self.clear_target_action = QAction("解除目標鎖定", self)
@@ -379,6 +382,14 @@ class MainWindow(QMainWindow):
         about_action = QAction("關於本系統", self)
         about_action.triggered.connect(self.on_about)
         help_menu.addAction(about_action)
+
+    def on_toggle_demo_mode(self, on):
+        self.settings.setValue("demo_mode", "true" if on else "false")
+        self._update_demo_label()
+        self.status.showMessage("展示模式開啟：點選娃娃即可鎖定" if on else "展示模式關閉：只偵測人", 3000)
+
+    def _update_demo_label(self):
+        self.demo_label.setText("偵測：展示模式（任何物體）" if self.demo_mode_action.isChecked() else "偵測：只偵測人")
 
     def _apply_discord_url(self, url):
         url = url.strip()
