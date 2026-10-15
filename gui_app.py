@@ -112,7 +112,8 @@ def send_parent_alert(frame, child_id, zone_mode=ZONE_MODE_DANGER):
   t.start()
 
 # ---- Re-ID 顏色比對門檻 ----
-REID_SIMILARITY_THRESHOLD = 0.45  # 相似度高於此值（滿分 1.0）自動綁定
+REID_SIMILARITY_THRESHOLD = 0.6   # 相似度高於此值（滿分 1.0）才算候選
+REID_CONFIRM_FRAMES = 3           # 同一個候選連續幾幀都最像，才真的接續（避免一閃而過就鎖錯）
 
 PANEL_STYLE = """
 QWidget#panel { background: #f8fafc; }
@@ -210,6 +211,7 @@ class MainWindow(QMainWindow):
         # ---- 狀態變數 ----
         self.target_id = None
         self.target_color_hist = None  # 儲存鎖定幼童的衣服顏色特徵
+        self._reset_reid()
         self.boxes = []
         self.drawing_zone = False
         self.zone_points = []
@@ -631,6 +633,7 @@ class MainWindow(QMainWindow):
         if self.open_camera(cam):
             self.target_id = None
             self.target_color_hist = None
+            self._reset_reid()
             self.zone_points = []
             self.zone_closed = False
             self._pending_zone_ratios = None
@@ -684,7 +687,13 @@ class MainWindow(QMainWindow):
     def on_clear_target(self):
         self.target_id = None
         self.target_color_hist = None
+        self._reset_reid()
         self.status.showMessage("已解除目標鎖定與特徵記憶", 3000)
+
+    def _reset_reid(self):
+        self._others_ids = set()       # 曾經和目標「同時」出現在畫面上的人，一定不是目標
+        self._reid_candidate = None    # 目前最像目標的候選 ID
+        self._reid_streak = 0          # 該候選已連續幾幀最像
 
     def on_toggle_draw_zone(self, checked):
         self.drawing_zone = checked
@@ -762,6 +771,7 @@ class MainWindow(QMainWindow):
             for track_id, x1, y1, x2, y2 in self.boxes:
                 if x1 <= x <= x2 and y1 <= y <= y2:
                     self.target_id = track_id
+                    self._reset_reid()
                     # 鎖定當下，計算並保存該目標的衣服特徵直方圖
                     if hasattr(self, "_current_raw_frame"):
                         self.target_color_hist = extract_color_hist(self._current_raw_frame, x1, y1, x2, y2)
@@ -915,32 +925,41 @@ class MainWindow(QMainWindow):
             if self.target_id is not None:
                 target_found = self.target_id in track_ids
 
-            # ---- 核心 Re-ID：若目標遺失，進行自動接續 ----
-            if self.target_id is not None and not target_found:
-                # 策略 A：畫面剛好只有一個人（單人兜底，超實用）
-                if len(track_ids) == 1:
-                    new_id = track_ids[0]
-                    self.target_id = new_id
-                    target_found = True
-                    self.status.showMessage(f"單人自動鎖定：接續目標 ID {new_id}", 2000)
-                
-                # 策略 B：畫面有多個人，使用顏色特徵直方圖比對
-                elif self.target_color_hist is not None:
-                    best_score = -1.0
-                    best_id = None
-                    for (x1, y1, x2, y2), track_id in zip(xyxy, track_ids):
-                        hist = extract_color_hist(frame, int(x1), int(y1), int(x2), int(y2))
-                        if hist is not None:
-                            score = cv2.compareHist(self.target_color_hist, hist, cv2.HISTCMP_CORREL)
-                            if score > best_score:
-                                best_score = score
-                                best_id = track_id
+            # 目標還在：記住同框的其他人（例如大人），之後目標不見時不會被拿來接續
+            if target_found:
+                self._others_ids.update(int(t) for t in track_ids if t != self.target_id)
+                self._reid_candidate = None
+                self._reid_streak = 0
 
-                    # 只要相似度大於 0.45 就接續
-                    if best_score >= REID_SIMILARITY_THRESHOLD:
+            # ---- 核心 Re-ID：若目標遺失，用衣服顏色在「新出現的人」裡找回來 ----
+            if self.target_id is not None and not target_found and self.target_color_hist is not None:
+                best_score = -1.0
+                best_id = None
+                for (x1, y1, x2, y2), track_id in zip(xyxy, track_ids):
+                    if track_id in self._others_ids:
+                        continue
+                    hist = extract_color_hist(frame, int(x1), int(y1), int(x2), int(y2))
+                    if hist is not None:
+                        score = cv2.compareHist(self.target_color_hist, hist, cv2.HISTCMP_CORREL)
+                        if score > best_score:
+                            best_score = score
+                            best_id = track_id
+
+                if best_score >= REID_SIMILARITY_THRESHOLD:
+                    if best_id == self._reid_candidate:
+                        self._reid_streak += 1
+                    else:
+                        self._reid_candidate = best_id
+                        self._reid_streak = 1
+                    if self._reid_streak >= REID_CONFIRM_FRAMES:
                         self.target_id = best_id
                         target_found = True
+                        self._reid_candidate = None
+                        self._reid_streak = 0
                         self.status.showMessage(f"特徵比對成功！自動鎖定 ID {best_id} (相似度: {best_score:.2f})", 3000)
+                else:
+                    self._reid_candidate = None
+                    self._reid_streak = 0
 
             # 繪製標記框與判定警戒區
             for (x1, y1, x2, y2), track_id in zip(xyxy, track_ids):
