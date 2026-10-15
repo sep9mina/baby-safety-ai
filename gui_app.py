@@ -5,6 +5,7 @@ PyQt5 圖形介面整合版 － 操作者面板版 + 目標顏色特徵自動重
   - 滑鼠鎖定目標幼童
   - HSV 顏色特徵萃取（小孩出鏡再進來時，自動比對衣服顏色重連目標 ID）
   - 矩形 / 多邊形危險警戒區與腳點判定
+  - 區域類型可切換：危險區（進入就警報）/ 安全區（離開就警報）
   - 支援實體 Webcam 與 IP 串流來源
   - 媽媽預錄語音防抖動警報
 """
@@ -47,8 +48,13 @@ PERSON_CLASS_ID = 0
 
 COLOR_TARGET = (0, 0, 255)      # 紅色：鎖定的目標(幼童)
 COLOR_OTHER = (0, 255, 0)       # 綠色：其他被偵測到的人
-COLOR_ZONE = (0, 255, 255)      # 黃色：警戒區
+COLOR_ZONE = (0, 255, 255)      # 黃色：警戒區（危險區模式）
+COLOR_SAFE_ZONE = (255, 200, 0) # 淺藍色：安全區模式
 COLOR_FOOT = (255, 0, 255)      # 洋紅色：腳點標記
+
+# ---- 區域類型 ----
+ZONE_MODE_DANGER = "danger"     # 危險區：幼童「進入」區域就警報
+ZONE_MODE_SAFE = "safe"         # 安全區：幼童「離開」區域就警報
 
 MODEL_NAME = "yolo11n.pt"
 
@@ -67,12 +73,13 @@ DISCORD_NOTIFY_COOLDOWN = 15.0  # 兩次發送給家長的最短間隔（秒）�
 _last_discord_notify_time = 0.0
 
 
-def _discord_worker(img_path, child_id):
+def _discord_worker(img_path, child_id, zone_mode):
   """在背景執行緒中傳送，保證主畫面完全不掉幀。"""
   try:
+    event = "已離開安全區" if zone_mode == ZONE_MODE_SAFE else "已進入危險警戒區"
     payload = {
         "content": (
-            f"🚨 **【即時危險警報】**\n偵測到幼童（ID: {child_id}）已進入危險警戒區！請立即確認現場狀況！"
+            f"🚨 **【即時危險警報】**\n偵測到幼童（ID: {child_id}）{event}！請立即確認現場狀況！"
         )
     }
     with open(img_path, "rb") as f:
@@ -83,7 +90,7 @@ def _discord_worker(img_path, child_id):
     print(f"⚠️ [通知失敗] 無法連線至 Discord: {e}")
 
 
-def send_parent_alert(frame, child_id):
+def send_parent_alert(frame, child_id, zone_mode=ZONE_MODE_DANGER):
   """觸發推播：儲存標記當下的現場截圖並啟動背景發送。"""
   global _last_discord_notify_time
   now = time.monotonic()
@@ -97,7 +104,7 @@ def send_parent_alert(frame, child_id):
 
   # 開啟背景執行緒發送
   t = threading.Thread(
-      target=_discord_worker, args=(img_filename, child_id), daemon=True
+      target=_discord_worker, args=(img_filename, child_id, zone_mode), daemon=True
   )
   t.start()
 
@@ -140,6 +147,9 @@ ALERT_STYLES = {
     "safe": ("安全\n幼童在警戒區外", "#bbf7d0", "#166534"),
     "danger_on": ("危險！\n幼童進入警戒區", "#dc2626", "#ffffff"),
     "danger_off": ("危險！\n幼童進入警戒區", "#fecaca", "#991b1b"),
+    "safe_in": ("安全\n幼童在安全區內", "#bbf7d0", "#166534"),
+    "left_on": ("危險！\n幼童離開安全區", "#dc2626", "#ffffff"),
+    "left_off": ("危險！\n幼童離開安全區", "#fecaca", "#991b1b"),
 }
 
 
@@ -215,6 +225,8 @@ class MainWindow(QMainWindow):
         self._last_voice_time = 0.0
         self.audio_path = None
         self.settings = QSettings("BaoBao", "GuiApp")
+        saved_mode = str(self.settings.value("zone_mode", ZONE_MODE_DANGER))
+        self.zone_mode = ZONE_MODE_SAFE if saved_mode == ZONE_MODE_SAFE else ZONE_MODE_DANGER
         self.player = QMediaPlayer(self)
         self.player.setVolume(80)
         self.player.error.connect(self._on_player_error)
@@ -362,6 +374,12 @@ class MainWindow(QMainWindow):
 
         zone_box = QGroupBox("警戒區")
         zone_layout = QVBoxLayout(zone_box)
+        self.zone_mode_combo = QComboBox()
+        self.zone_mode_combo.addItem("危險區（進入就警報）", ZONE_MODE_DANGER)
+        self.zone_mode_combo.addItem("安全區（離開就警報）", ZONE_MODE_SAFE)
+        self.zone_mode_combo.setCurrentIndex(self.zone_mode_combo.findData(self.zone_mode))
+        self.zone_mode_combo.activated.connect(self.on_zone_mode_changed)
+        zone_layout.addWidget(self.zone_mode_combo)
         self.btn_rect = self._make_button("矩形框選（拖曳）", self.draw_rect_action, checkable=True)
         self.btn_poly = self._make_button("多邊形（逐點點擊）", self.draw_zone_action, checkable=True)
         zone_layout.addWidget(self.btn_rect)
@@ -481,18 +499,35 @@ class MainWindow(QMainWindow):
             f"background: {bg}; color: {fg}; border-radius: 14px; padding: 8px; font-size: 20px; font-weight: bold;"
         )
 
-    def _update_alert_indicator(self, target_found, target_in_zone):
+    def _update_alert_indicator(self, target_found, target_danger):
+        safe_mode = self.zone_mode == ZONE_MODE_SAFE
         if self.target_id is None:
             key = "idle"
         elif not self.zone_closed:
             key = "nozone"
         elif not target_found:
             key = "lost"
-        elif target_in_zone:
-            key = "danger_on" if int(time.monotonic() * 3) % 2 == 0 else "danger_off"
+        elif target_danger:
+            blink_on = int(time.monotonic() * 3) % 2 == 0
+            if safe_mode:
+                key = "left_on" if blink_on else "left_off"
+            else:
+                key = "danger_on" if blink_on else "danger_off"
         else:
-            key = "safe"
+            key = "safe_in" if safe_mode else "safe"
         self._set_alert(key)
+
+    def on_zone_mode_changed(self, idx):
+        mode = self.zone_mode_combo.itemData(idx)
+        if mode == self.zone_mode:
+            return
+        self.zone_mode = mode
+        self.settings.setValue("zone_mode", mode)
+        # 切換模式時重新計算防抖動，避免沿用舊模式的計數直接觸發警報
+        self._in_zone_frames = 0
+        self._out_zone_frames = 0
+        name = "安全區：幼童離開區域就警報" if mode == ZONE_MODE_SAFE else "危險區：幼童進入區域就警報"
+        self.status.showMessage(f"區域類型已切換為{name}", 3000)
 
     def open_camera(self, index):
         if self.cap is not None:
@@ -778,8 +813,9 @@ class MainWindow(QMainWindow):
     def _on_player_error(self, *_):
         self.status.showMessage(f"語音播放失敗：{self.player.errorString()}", 6000)
 
-    def _check_voice_alert(self, target_in_zone):
-        if target_in_zone:
+    def _check_voice_alert(self, target_danger):
+        # 計數器沿用原名稱：_in_zone_frames 代表「連續處於危險狀態」的幀數
+        if target_danger:
             self._in_zone_frames += 1
             self._out_zone_frames = 0
         else:
@@ -882,24 +918,31 @@ class MainWindow(QMainWindow):
                     if self.zone_closed:
                         target_in_zone = is_inside_zone(self.zone_points, (foot_x, foot_y))
 
+        # 危險區模式：在區域內 = 危險；安全區模式：離開區域 = 危險
+        target_danger = False
+        if self.zone_closed and target_found:
+            if self.zone_mode == ZONE_MODE_SAFE:
+                target_danger = not target_in_zone
+            else:
+                target_danger = target_in_zone
+
         self.boxes = current_boxes
         self._draw_zone(annotated)
-        self._draw_status_overlay(annotated, target_found, target_in_zone)
+        self._draw_status_overlay(annotated, target_found, target_danger)
         self._show_frame(annotated)
 
         # 更新右側面板的大型狀態燈
-        self._update_alert_indicator(target_found, target_in_zone)
+        self._update_alert_indicator(target_found, target_danger)
 
-        # 語音警報：幼童進入警戒區 -> 播放媽媽預錄語音
-        self._check_voice_alert(target_in_zone)
+        # 語音警報：幼童進入危險區 / 離開安全區 -> 播放媽媽預錄語音
+        self._check_voice_alert(target_danger)
 
-        # ---- 家長推播：目標在警戒區且語音已達觸發條件時，背景發送 Discord 截圖 ----
+        # ---- 家長推播：目標處於危險狀態且語音已達觸發條件時，背景發送 Discord 截圖 ----
         if (
-            target_in_zone
-            and target_found
+            target_danger
             and self._in_zone_frames >= ALERT_ENTER_FRAMES
         ):
-          send_parent_alert(annotated, self.target_id)
+          send_parent_alert(annotated, self.target_id, self.zone_mode)
 
     def _draw_zone(self, annotated):
         if self.drawing_rect and self.rect_start and self.rect_cur:
@@ -907,24 +950,26 @@ class MainWindow(QMainWindow):
 
         if not self.zone_points:
             return
+        zone_color = COLOR_SAFE_ZONE if self.zone_mode == ZONE_MODE_SAFE else COLOR_ZONE
         pts = np.array(self.zone_points, dtype=np.int32)
         if self.zone_closed and len(pts) >= 3:
             overlay = annotated.copy()
-            cv2.fillPoly(overlay, [pts], COLOR_ZONE)
+            cv2.fillPoly(overlay, [pts], zone_color)
             cv2.addWeighted(overlay, 0.25, annotated, 0.75, 0, dst=annotated)
-            cv2.polylines(annotated, [pts], isClosed=True, color=COLOR_ZONE, thickness=2)
+            cv2.polylines(annotated, [pts], isClosed=True, color=zone_color, thickness=2)
         else:
-            cv2.polylines(annotated, [pts], isClosed=False, color=COLOR_ZONE, thickness=2)
+            cv2.polylines(annotated, [pts], isClosed=False, color=zone_color, thickness=2)
         for px, py in self.zone_points:
-            cv2.circle(annotated, (px, py), 4, COLOR_ZONE, -1)
+            cv2.circle(annotated, (px, py), 4, zone_color, -1)
 
-    def _draw_status_overlay(self, annotated, target_found, target_in_zone):
+    def _draw_status_overlay(self, annotated, target_found, target_danger):
+        safe_mode = self.zone_mode == ZONE_MODE_SAFE
         if self.drawing_rect:
             mode_text = "Drag to draw rect zone"
         elif self.drawing_zone:
             mode_text = f"Drawing zone... points={len(self.zone_points)}"
         elif self.zone_closed:
-            mode_text = "Zone ready"
+            mode_text = "Safe zone ready" if safe_mode else "Danger zone ready"
         else:
             mode_text = "No zone yet"
         cv2.putText(annotated, mode_text, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 0), 2)
@@ -938,8 +983,9 @@ class MainWindow(QMainWindow):
         cv2.putText(annotated, target_text, (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 0), 2)
 
         if self.zone_closed and target_found:
-            if target_in_zone:
-                cv2.putText(annotated, "DANGER: TARGET IN ZONE!", (10, 100), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 3)
+            if target_danger:
+                danger_text = "DANGER: TARGET LEFT SAFE ZONE!" if safe_mode else "DANGER: TARGET IN ZONE!"
+                cv2.putText(annotated, danger_text, (10, 100), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 3)
             else:
                 cv2.putText(annotated, "Safe", (10, 100), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
 
