@@ -21,6 +21,8 @@ import cv2
 import numpy as np
 from ultralytics import YOLO
 
+from stream_reader import LatestFrameReader, open_capture
+
 from PyQt5.QtCore import QSettings, Qt, QTimer, QUrl
 from PyQt5.QtGui import QImage, QPixmap
 from PyQt5.QtMultimedia import QMediaContent, QMediaPlayer
@@ -564,16 +566,19 @@ class MainWindow(QMainWindow):
 
     def open_camera(self, index):
         if self.cap is not None:
-            self.cap.release()
+            self.cap.stop()
+            self.cap = None
 
         src = int(index) if isinstance(index, str) and index.isdigit() else index
-        self.cap = cv2.VideoCapture(src)
-        if isinstance(src, str) and (src.startswith("http") or src.startswith("rtsp")):
-            self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-
-        if not self.cap.isOpened():
+        first_cap = open_capture(src)
+        if not first_cap.isOpened():
+            first_cap.release()
             QMessageBox.warning(self, "錯誤", f"無法開啟影像來源：{index}")
             return False
+
+        # 背景執行緒一直讀、只留最新一幀，網路串流才不會越跑越延遲；斷線會自動重連
+        caps = [first_cap]
+        self.cap = LatestFrameReader(src, opener=lambda s: caps.pop() if caps else open_capture(s)).start()
         self.camera_index = index
         return True
 
@@ -639,7 +644,7 @@ class MainWindow(QMainWindow):
         self.timer.stop()
         current = self.camera_index
         if self.cap is not None:
-            self.cap.release()
+            self.cap.stop()
             self.cap = None
 
         self.status.showMessage("掃描攝影機中...")
@@ -667,11 +672,6 @@ class MainWindow(QMainWindow):
         self._pending_zone_ratios = None
         self._save_zone()
         self.status.showMessage("鏡像狀態已變更，警戒區已清除", 3000)
-
-    def beautify(self, frame, strength=0.6):
-        smooth = cv2.bilateralFilter(frame, 9, 50, 50)
-        out = cv2.addWeighted(smooth, strength, frame, 1 - strength, 0)
-        return cv2.convertScaleAbs(out, alpha=1.0, beta=8)
 
     def on_toggle_target_mode(self, checked):
         self.setting_target_mode = checked
@@ -879,9 +879,9 @@ class MainWindow(QMainWindow):
     # 影像主迴圈
     # ------------------------------------------------------------------
     def update_frame(self):
-        if self.cap is None or not self.cap.isOpened():
+        if self.cap is None:
             return
-        ok, frame = self.cap.read()
+        ok, frame = self.cap.read(timeout=0)
         if not ok:
             return
 
@@ -901,7 +901,7 @@ class MainWindow(QMainWindow):
             verbose=False,
         )
 
-        annotated = self.beautify(frame)
+        annotated = frame.copy()
         current_boxes = []
         target_in_zone = False
         target_found = False
@@ -1048,7 +1048,7 @@ class MainWindow(QMainWindow):
         self.timer.stop()
         self.player.stop()
         if self.cap is not None:
-            self.cap.release()
+            self.cap.stop()
         event.accept()
 
 
