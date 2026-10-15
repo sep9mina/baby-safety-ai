@@ -60,6 +60,7 @@ ZONE_MODE_DANGER = "danger"     # 危險區：幼童「進入」區域就警報
 ZONE_MODE_SAFE = "safe"         # 安全區：幼童「離開」區域就警報
 
 MODEL_NAME = "yolo11n.pt"
+TRACKER_CFG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bytetrack_custom.yaml")
 
 # ---- 語音警報參數 ----
 ALERT_ENTER_FRAMES = 4          # 連續幾幀在警戒區內才觸發語音
@@ -190,6 +191,14 @@ def extract_color_hist(frame, x1, y1, x2, y2):
     hist = cv2.calcHist([hsv], [0, 1], None, [30, 32], [0, 180, 0, 256])
     cv2.normalize(hist, hist, alpha=0, beta=1, norm_type=cv2.NORM_MINMAX)
     return hist
+
+
+def box_iou(a, b):
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
 
 
 def find_available_cameras(max_index=5):
@@ -906,7 +915,7 @@ class MainWindow(QMainWindow):
         results = self.model.track(
             frame,
             persist=True,
-            tracker="bytetrack.yaml",
+            tracker=TRACKER_CFG,
             classes=[PERSON_CLASS_ID],
             verbose=False,
         )
@@ -926,8 +935,12 @@ class MainWindow(QMainWindow):
                 target_found = self.target_id in track_ids
 
             # 目標還在：記住同框的其他人（例如大人），之後目標不見時不會被拿來接續
+            # 和目標框大幅重疊的是 YOLO 在目標身上多框出來的重複框，不能算「別人」
             if target_found:
-                self._others_ids.update(int(t) for t in track_ids if t != self.target_id)
+                tbox = xyxy[list(track_ids).index(self.target_id)]
+                for box, t in zip(xyxy, track_ids):
+                    if t != self.target_id and box_iou(box, tbox) < 0.3:
+                        self._others_ids.add(int(t))
                 self._reid_candidate = None
                 self._reid_streak = 0
 
