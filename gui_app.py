@@ -10,6 +10,7 @@ PyQt5 圖形介面整合版 － 操作者面板版 + 目標顏色特徵自動重
   - 媽媽預錄語音防抖動警報
 """
 
+import json
 import os
 import sys
 import threading
@@ -227,6 +228,8 @@ class MainWindow(QMainWindow):
         self.settings = QSettings("BaoBao", "GuiApp")
         saved_mode = str(self.settings.value("zone_mode", ZONE_MODE_DANGER))
         self.zone_mode = ZONE_MODE_SAFE if saved_mode == ZONE_MODE_SAFE else ZONE_MODE_DANGER
+        # 上次存的警戒區（比例座標），等第一幀拿到畫面尺寸後再換算成像素
+        self._pending_zone_ratios = self._load_saved_zone()
         self.player = QMediaPlayer(self)
         self.player.setVolume(80)
         self.player.error.connect(self._on_player_error)
@@ -529,6 +532,36 @@ class MainWindow(QMainWindow):
         name = "安全區：幼童離開區域就警報" if mode == ZONE_MODE_SAFE else "危險區：幼童進入區域就警報"
         self.status.showMessage(f"區域類型已切換為{name}", 3000)
 
+    # ------------------------------------------------------------------
+    # 警戒區存檔：以比例座標（0~1）存進 QSettings，換解析度也能對上
+    # ------------------------------------------------------------------
+    def _save_zone(self):
+        if self.zone_closed and self._last_frame_size is not None:
+            w, h = self._last_frame_size
+            ratios = [[round(x / w, 4), round(y / h, 4)] for x, y in self.zone_points]
+            self.settings.setValue("zone_points", json.dumps(ratios))
+        else:
+            self.settings.remove("zone_points")
+
+    def _load_saved_zone(self):
+        raw = self.settings.value("zone_points", "")
+        if not raw:
+            return None
+        try:
+            ratios = json.loads(str(raw))
+        except ValueError:
+            return None
+        if not isinstance(ratios, list) or len(ratios) < 3:
+            return None
+        return ratios
+
+    def _restore_pending_zone(self):
+        w, h = self._last_frame_size
+        self.zone_points = [(int(rx * w), int(ry * h)) for rx, ry in self._pending_zone_ratios]
+        self.zone_closed = True
+        self._pending_zone_ratios = None
+        self.status.showMessage(f"已載入上次的警戒區（{len(self.zone_points)} 頂點）", 3000)
+
     def open_camera(self, index):
         if self.cap is not None:
             self.cap.release()
@@ -595,6 +628,8 @@ class MainWindow(QMainWindow):
             self.target_color_hist = None
             self.zone_points = []
             self.zone_closed = False
+            self._pending_zone_ratios = None
+            self._save_zone()
             self.status.showMessage("已切換攝影機，目標與區域已重置", 3000)
         else:
             self.open_camera(old)
@@ -629,6 +664,8 @@ class MainWindow(QMainWindow):
         self.mirror = checked
         self.zone_points = []
         self.zone_closed = False
+        self._pending_zone_ratios = None
+        self._save_zone()
         self.status.showMessage("鏡像狀態已變更，警戒區已清除", 3000)
 
     def beautify(self, frame, strength=0.6):
@@ -669,7 +706,8 @@ class MainWindow(QMainWindow):
             self.drawing_zone = False
             self.draw_zone_action.setChecked(False)
             self.draw_zone_action.setText("開始畫警戒區")
-            self.status.showMessage(f"警戒區已封閉（{len(self.zone_points)} 頂點）", 3000)
+            self._save_zone()
+            self.status.showMessage(f"警戒區已封閉並存檔（{len(self.zone_points)} 頂點）", 3000)
         else:
             QMessageBox.information(self, "提示", "至少要點 3 個點才能封閉警戒區")
 
@@ -681,6 +719,8 @@ class MainWindow(QMainWindow):
         self.draw_rect_action.setChecked(False)
         self.drawing_rect = False
         self.rect_start = self.rect_cur = None
+        self._pending_zone_ratios = None
+        self._save_zone()
         self.status.showMessage("已清除警戒區", 3000)
 
     def on_toggle_draw_rect(self, checked):
@@ -742,7 +782,8 @@ class MainWindow(QMainWindow):
             if right - left > 10 and bottom - top > 10:
                 self.zone_points = [(left, top), (right, top), (right, bottom), (left, bottom)]
                 self.zone_closed = True
-                self.status.showMessage("矩形警戒區已設定", 3000)
+                self._save_zone()
+                self.status.showMessage("矩形警戒區已設定並存檔", 3000)
             self.rect_start = self.rect_cur = None
             self.drawing_rect = False
             self.draw_rect_action.setChecked(False)
@@ -849,6 +890,8 @@ class MainWindow(QMainWindow):
 
         self._current_raw_frame = frame.copy()
         self._last_frame_size = (frame.shape[1], frame.shape[0])
+        if self._pending_zone_ratios is not None:
+            self._restore_pending_zone()
 
         results = self.model.track(
             frame,
