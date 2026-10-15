@@ -53,6 +53,7 @@ PERSON_CLASS_ID = 0
 
 COLOR_TARGET = (0, 0, 255)      # 紅色：鎖定的目標(幼童)
 COLOR_OTHER = (0, 255, 0)       # 綠色：其他被偵測到的人
+COLOR_OBJECT = (160, 160, 160)  # 灰色：展示模式下的其他物體
 COLOR_ZONE = (0, 255, 255)      # 黃色：警戒區（危險區模式）
 COLOR_SAFE_ZONE = (255, 200, 0) # 淺藍色：安全區模式
 COLOR_FOOT = (255, 0, 255)      # 洋紅色：腳點標記
@@ -328,6 +329,11 @@ class MainWindow(QMainWindow):
         self.set_target_action.setChecked(True)
         self.set_target_action.triggered.connect(self.on_toggle_target_mode)
         target_menu.addAction(self.set_target_action)
+
+        self.demo_mode_action = QAction("展示模式（可鎖定任何物體，用娃娃代替幼童）", self, checkable=True)
+        self.demo_mode_action.triggered.connect(
+            lambda on: self.status.showMessage("展示模式開啟：點選娃娃即可鎖定" if on else "展示模式關閉：只偵測人", 3000))
+        target_menu.addAction(self.demo_mode_action)
 
         self.clear_target_action = QAction("解除目標鎖定", self)
         self.clear_target_action.triggered.connect(self.on_clear_target)
@@ -993,7 +999,8 @@ class MainWindow(QMainWindow):
             frame,
             persist=True,
             tracker=TRACKER_CFG,
-            classes=[PERSON_CLASS_ID],
+            # 展示模式：娃娃常被 YOLO 認成泰迪熊、消防栓等其他類別，所以不限定只追「人」
+            classes=None if self.demo_mode_action.isChecked() else [PERSON_CLASS_ID],
             verbose=False,
         )
 
@@ -1006,6 +1013,7 @@ class MainWindow(QMainWindow):
         if boxes.id is not None:
             xyxy = boxes.xyxy.cpu().numpy()
             track_ids = boxes.id.cpu().numpy().astype(int)
+            class_ids = boxes.cls.cpu().numpy().astype(int)
 
             # 檢查原本鎖定的目標是否還在視野中
             if self.target_id is not None:
@@ -1052,15 +1060,18 @@ class MainWindow(QMainWindow):
                     self._reid_streak = 0
 
             # 繪製標記框與判定警戒區
-            for (x1, y1, x2, y2), track_id in zip(xyxy, track_ids):
+            for (x1, y1, x2, y2), track_id, cls_id in zip(xyxy, track_ids, class_ids):
                 x1, y1, x2, y2 = int(x1), int(y1), int(x2), int(y2)
                 current_boxes.append((track_id, x1, y1, x2, y2))
 
                 is_target = (track_id == self.target_id)
-                color = COLOR_TARGET if is_target else COLOR_OTHER
-                cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 3 if is_target else 2)
+                is_person = (cls_id == PERSON_CLASS_ID)
+                color = COLOR_TARGET if is_target else (COLOR_OTHER if is_person else COLOR_OBJECT)
+                cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 3 if is_target else (2 if is_person else 1))
 
                 label = f"TARGET id={track_id}" if is_target else f"id={track_id}"
+                if not is_person:
+                    label += f" {self.model.names[cls_id]}"
                 cv2.putText(annotated, label, (x1, max(y1 - 10, 15)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
 
                 foot_x, foot_y = get_foot_point(x1, y1, x2, y2)
