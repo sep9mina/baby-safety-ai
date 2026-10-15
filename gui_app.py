@@ -61,7 +61,7 @@ MODEL_NAME = "yolo11n.pt"
 # ---- 語音警報參數 ----
 ALERT_ENTER_FRAMES = 4          # 連續幾幀在警戒區內才觸發語音
 ALERT_LEAVE_FRAMES = 10         # 連續幾幀不在警戒區才算離開
-ALERT_REPLAY_SECONDS = 2.0      # 重複播放間隔
+ALERT_REPLAY_SECONDS = 1.0      # 重複播放間隔
 DEFAULT_AUDIO_NAMES = ("mom_voice.wav", "mom_voice.mp3")
 
 # ---------------------------------------------------------------------------
@@ -69,7 +69,7 @@ DEFAULT_AUDIO_NAMES = ("mom_voice.wav", "mom_voice.mp3")
 # ---------------------------------------------------------------------------
 # 請將下方的網址替換為你的 Webhook 網址
 DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/1557385801170559076/MUWJ4qb4wzEyAyrr9KsT_QIFDzsv2psQu2vUCYro1axcxTWv7Xzo8DoFn4XFPd2HQQCV"
-DISCORD_NOTIFY_COOLDOWN = 15.0  # 兩次發送給家長的最短間隔（秒），避免洗版
+DISCORD_NOTIFY_COOLDOWN = 5.0   # 兩次發送給家長的最短間隔（秒），避免洗版（Discord 限制約每 2 秒 5 則）
 _last_discord_notify_time = 0.0
 
 
