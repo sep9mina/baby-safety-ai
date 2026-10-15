@@ -30,12 +30,14 @@ from PyQt5.QtWidgets import (
     QAction,
     QApplication,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QGroupBox,
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
     QPushButton,
@@ -71,10 +73,27 @@ DEFAULT_AUDIO_NAMES = ("mom_voice.wav", "mom_voice.mp3")
 # ---------------------------------------------------------------------------
 # 家長端 Discord 推播模組
 # ---------------------------------------------------------------------------
-# 請將下方的網址替換為你的 Webhook 網址
+# 預設網址（Demo 用）；使用者可從選單「設定 → Discord 通知網址」改成自己的，存在本機不進程式碼
 DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/1557385801170559076/MUWJ4qb4wzEyAyrr9KsT_QIFDzsv2psQu2vUCYro1axcxTWv7Xzo8DoFn4XFPd2HQQCV"
 DISCORD_NOTIFY_COOLDOWN = 5.0   # 兩次發送給家長的最短間隔（秒），避免洗版（Discord 限制約每 2 秒 5 則）
 _last_discord_notify_time = 0.0
+_active_webhook_url = DISCORD_WEBHOOK_URL  # 目前實際使用的網址
+
+
+def set_webhook_url(url):
+  global _active_webhook_url
+  _active_webhook_url = url or DISCORD_WEBHOOK_URL
+
+
+def send_discord_test(url):
+  """送一則純文字測試訊息，回傳 (成功與否, 說明)"""
+  try:
+    r = requests.post(url, data={"content": "✅ 寶寶守護系統：Discord 通知連線測試成功"}, timeout=5)
+    if r.status_code in (200, 204):
+      return True, "測試訊息已送出，請到 Discord 頻道確認"
+    return False, f"Discord 回應錯誤（HTTP {r.status_code}），請確認網址是否正確"
+  except Exception as e:
+    return False, f"無法連線至 Discord：{e}"
 
 
 def _discord_worker(img_path, child_id, zone_mode):
@@ -88,7 +107,7 @@ def _discord_worker(img_path, child_id, zone_mode):
     }
     with open(img_path, "rb") as f:
       files = {"file": (os.path.basename(img_path), f, "image/jpeg")}
-      requests.post(DISCORD_WEBHOOK_URL, data=payload, files=files, timeout=5)
+      requests.post(_active_webhook_url, data=payload, files=files, timeout=5)
     print(f"[通知成功] 已發送即時危險截圖至 Discord (幼童 ID: {child_id})")
   except Exception as e:
     print(f"⚠️ [通知失敗] 無法連線至 Discord: {e}")
@@ -273,6 +292,9 @@ class MainWindow(QMainWindow):
         self.status = QStatusBar()
         self.setStatusBar(self.status)
         self.status.showMessage("就緒")
+        self.discord_label = QLabel()
+        self.status.addPermanentWidget(self.discord_label)
+        self._apply_discord_url(str(self.settings.value("discord_url", "")))
 
         self._build_menu()
         self._build_central()
@@ -342,10 +364,65 @@ class MainWindow(QMainWindow):
         self.test_audio_action.triggered.connect(self.on_test_audio)
         alarm_menu.addAction(self.test_audio_action)
 
+        settings_menu = menubar.addMenu("設定(&S)")
+        discord_action = QAction("Discord 通知網址...", self)
+        discord_action.triggered.connect(self.on_discord_settings)
+        settings_menu.addAction(discord_action)
+
         help_menu = menubar.addMenu("說明(&H)")
         about_action = QAction("關於本系統", self)
         about_action.triggered.connect(self.on_about)
         help_menu.addAction(about_action)
+
+    def _apply_discord_url(self, url):
+        url = url.strip()
+        set_webhook_url(url)
+        self.discord_label.setText("Discord：自訂" if url else "Discord：預設（Demo）")
+
+    def on_discord_settings(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Discord 通知網址")
+        dlg.resize(560, 150)
+        layout = QVBoxLayout(dlg)
+        layout.addWidget(QLabel("貼上你的 Discord Webhook 網址（留空 = 使用預設 Demo 網址）："))
+        edit = QLineEdit(str(self.settings.value("discord_url", "")))
+        edit.setPlaceholderText("https://discord.com/api/webhooks/...")
+        layout.addWidget(edit)
+
+        row = QHBoxLayout()
+        test_btn = QPushButton("測試發送")
+        reset_btn = QPushButton("恢復預設")
+        save_btn = QPushButton("儲存")
+        cancel_btn = QPushButton("取消")
+        for b in (test_btn, reset_btn, save_btn, cancel_btn):
+            row.addWidget(b)
+        layout.addLayout(row)
+
+        def on_test():
+            url = edit.text().strip() or DISCORD_WEBHOOK_URL
+            ok, msg = send_discord_test(url)
+            (QMessageBox.information if ok else QMessageBox.warning)(dlg, "測試結果", msg)
+
+        def on_save():
+            url = edit.text().strip()
+            if url and not url.startswith("https://discord.com/api/webhooks/"):
+                QMessageBox.warning(dlg, "網址格式不對", "Webhook 網址應以 https://discord.com/api/webhooks/ 開頭")
+                return
+            dlg.accept()
+
+        test_btn.clicked.connect(on_test)
+        reset_btn.clicked.connect(lambda: edit.setText(""))
+        save_btn.clicked.connect(on_save)
+        cancel_btn.clicked.connect(dlg.reject)
+
+        if dlg.exec_() == QDialog.Accepted:
+            url = edit.text().strip()
+            if url:
+                self.settings.setValue("discord_url", url)
+            else:
+                self.settings.remove("discord_url")
+            self._apply_discord_url(url)
+            self.status.showMessage("Discord 通知網址已更新", 3000)
 
     def _make_button(self, text, action, checkable=False, name=None, tip=None):
         btn = QPushButton(text)
