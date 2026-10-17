@@ -1,14 +1,17 @@
 """
-PyQt5 圖形介面整合版 － 操作者面板版 + 目標顏色特徵自動重連（Re-ID）
-功能：
-  - YOLO11n + ByteTrack 人物追蹤
-  - 滑鼠鎖定目標幼童
-  - HSV 顏色特徵萃取（小孩出鏡再進來時，自動比對衣服顏色重連目標 ID）
-  - 矩形 / 多邊形危險警戒區與腳點判定
-  - 支援實體 Webcam 與 IP 串流來源
-  - 媽媽預錄語音防抖動警報
+PyQt5 圖形介面整合版 － 萬潤 2026 競賽整合最終版
+整合特點：
+  - 安全區 / 危險區模式切換（進入警戒 / 離開警戒）
+  - 警戒區自動比例存檔與載入（換解析度仍對齊）
+  - 最新幀背景讀取器 LatestFrameReader（消除串流延遲、支援斷線自動重連）
+  - YOLO11n + ByteTrack 自訂參數（延長緩衝防掉 ID）
+  - 連續幀驗證 HSV 色彩直方圖特徵重連（防跳大人、穩定鎖回）
+  - 展示模式（玩偶/任何物體鎖定支援）
+  - Discord Webhook 彈窗設定、即時測試與冷卻推播（5 秒間隔）
+  - 媽媽預錄語音即時防抖動警報（1 秒重播）
 """
 
+import json
 import os
 import sys
 import threading
@@ -19,6 +22,8 @@ import cv2
 import numpy as np
 from ultralytics import YOLO
 
+from stream_reader import LatestFrameReader, open_capture
+
 from PyQt5.QtCore import QSettings, Qt, QTimer, QUrl
 from PyQt5.QtGui import QImage, QPixmap
 from PyQt5.QtMultimedia import QMediaContent, QMediaPlayer
@@ -26,12 +31,14 @@ from PyQt5.QtWidgets import (
     QAction,
     QApplication,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QGroupBox,
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
     QPushButton,
@@ -43,66 +50,92 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+# ---- 物件類別與門檻常數 ----
 PERSON_CLASS_ID = 0
+TEDDY_CLASS_ID = 77             # COCO：teddy bear
+TARGET_CLASS_IDS = [PERSON_CLASS_ID, TEDDY_CLASS_ID]
+DETECT_CONF = 0.15              # 玩偶信心門檻較低，設為 0.15p
 
-COLOR_TARGET = (0, 0, 255)      # 紅色：鎖定的目標(幼童)
+COLOR_TARGET = (0, 0, 255)      # 紅色：鎖定的目標(幼童/玩偶)
 COLOR_OTHER = (0, 255, 0)       # 綠色：其他被偵測到的人
-COLOR_ZONE = (0, 255, 255)      # 黃色：警戒區
+COLOR_OBJECT = (160, 160, 160)  # 灰色：展示模式下的其他物體
+COLOR_ZONE = (0, 255, 255)      # 黃色：警戒區（危險區模式）
+COLOR_SAFE_ZONE = (255, 200, 0) # 淺藍色：安全區模式
 COLOR_FOOT = (255, 0, 255)      # 洋紅色：腳點標記
 
+# ---- 區域類型 ----
+ZONE_MODE_DANGER = "danger"     # 危險區：幼童「進入」區域就警報
+ZONE_MODE_SAFE = "safe"         # 安全區：幼童「離開」區域就警報
+
 MODEL_NAME = "yolo11n.pt"
+TRACKER_CFG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bytetrack_custom.yaml")
 
 # ---- 語音警報參數 ----
-ALERT_ENTER_FRAMES = 4          # 連續幾幀在警戒區內才觸發語音
-ALERT_LEAVE_FRAMES = 10         # 連續幾幀不在警戒區才算離開
-ALERT_REPLAY_SECONDS = 2.0      # 重複播放間隔
+ALERT_ENTER_FRAMES = 4          # 連續幾幀處於危險狀態才觸發警報
+ALERT_LEAVE_FRAMES = 10         # 連續幾幀不在危險狀態才算脫離
+ALERT_REPLAY_SECONDS = 1.0      # 重複播放間隔：1.0 秒
 DEFAULT_AUDIO_NAMES = ("mom_voice.wav", "mom_voice.mp3")
 
-# ---------------------------------------------------------------------------
-# 家長端 Discord 推播模組
-# ---------------------------------------------------------------------------
-# 請將下方的網址替換為你的 Webhook 網址
+# ---- Discord 推播模組 ----
 DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/1557385801170559076/MUWJ4qb4wzEyAyrr9KsT_QIFDzsv2psQu2vUCYro1axcxTWv7Xzo8DoFn4XFPd2HQQCV"
-DISCORD_NOTIFY_COOLDOWN = 15.0  # 兩次發送給家長的最短間隔（秒），避免洗版
+DISCORD_NOTIFY_COOLDOWN = 5.0   # 發送間隔：5.0 秒
 _last_discord_notify_time = 0.0
+_active_webhook_url = DISCORD_WEBHOOK_URL
 
 
-def _discord_worker(img_path, child_id):
-  """在背景執行緒中傳送，保證主畫面完全不掉幀。"""
-  try:
-    payload = {
-        "content": (
-            f"🚨 **【即時危險警報】**\n偵測到幼童（ID: {child_id}）已進入危險警戒區！請立即確認現場狀況！"
-        )
-    }
-    with open(img_path, "rb") as f:
-      files = {"file": (os.path.basename(img_path), f, "image/jpeg")}
-      requests.post(DISCORD_WEBHOOK_URL, data=payload, files=files, timeout=5)
-    print(f"[通知成功] 已發送即時危險截圖至 Discord (幼童 ID: {child_id})")
-  except Exception as e:
-    print(f"⚠️ [通知失敗] 無法連線至 Discord: {e}")
+def set_webhook_url(url):
+    global _active_webhook_url
+    _active_webhook_url = url or DISCORD_WEBHOOK_URL
 
 
-def send_parent_alert(frame, child_id):
-  """觸發推播：儲存標記當下的現場截圖並啟動背景發送。"""
-  global _last_discord_notify_time
-  now = time.monotonic()
-  if now - _last_discord_notify_time < DISCORD_NOTIFY_COOLDOWN:
-    return
+def send_discord_test(url):
+    """送一則純文字測試訊息，回傳 (成功與否, 說明)"""
+    try:
+        r = requests.post(url, data={"content": "✅ 寶寶守護系統：Discord 通知連線測試成功"}, timeout=5)
+        if r.status_code in (200, 204):
+            return True, "測試訊息已送出，請到 Discord 頻道確認"
+        return False, f"Discord 回應錯誤（HTTP {r.status_code}），請確認網址是否正確"
+    except Exception as e:
+        return False, f"無法連線至 Discord：{e}"
 
-  _last_discord_notify_time = now
-  os.makedirs("snapshots", exist_ok=True)
-  img_filename = f"snapshots/alert_{int(time.time())}_child{child_id}.jpg"
-  cv2.imwrite(img_filename, frame)
 
-  # 開啟背景執行緒發送
-  t = threading.Thread(
-      target=_discord_worker, args=(img_filename, child_id), daemon=True
-  )
-  t.start()
+def _discord_worker(img_path, child_id, zone_mode):
+    """在背景執行緒中傳送截圖與文字，避免畫面掉幀"""
+    try:
+        event = "已離開安全區" if zone_mode == ZONE_MODE_SAFE else "已進入危險警戒區"
+        payload = {
+            "content": f"🚨 **【即時危險警報】**\n偵測到目標幼童（ID: {child_id}）{event}！請立即確認現場狀況！"
+        }
+        with open(img_path, "rb") as f:
+            files = {"file": (os.path.basename(img_path), f, "image/jpeg")}
+            requests.post(_active_webhook_url, data=payload, files=files, timeout=5)
+        print(f"[通知成功] 已發送即時危險截圖至 Discord (目標 ID: {child_id})")
+    except Exception as e:
+        print(f"⚠️ [通知失敗] 無法連線至 Discord: {e}")
+
+
+def send_parent_alert(frame, child_id, zone_mode=ZONE_MODE_DANGER):
+    global _last_discord_notify_time
+    now = time.monotonic()
+    if now - _last_discord_notify_time < DISCORD_NOTIFY_COOLDOWN:
+        return
+
+    _last_discord_notify_time = now
+    os.makedirs("snapshots", exist_ok=True)
+    img_filename = f"snapshots/alert_{int(time.time())}_child{child_id}.jpg"
+    cv2.imwrite(img_filename, frame)
+
+    t = threading.Thread(
+        target=_discord_worker,
+        args=(img_filename, child_id, zone_mode),
+        daemon=True
+    )
+    t.start()
+
 
 # ---- Re-ID 顏色比對門檻 ----
-REID_SIMILARITY_THRESHOLD = 0.45  # 相似度高於此值（滿分 1.0）自動綁定
+REID_SIMILARITY_THRESHOLD = 0.55  # 相似度門檻
+REID_CONFIRM_FRAMES = 3          # 連續 3 幀確認，防止跳到路人身上
 
 PANEL_STYLE = """
 QWidget#panel { background: #f8fafc; }
@@ -140,6 +173,9 @@ ALERT_STYLES = {
     "safe": ("安全\n幼童在警戒區外", "#bbf7d0", "#166534"),
     "danger_on": ("危險！\n幼童進入警戒區", "#dc2626", "#ffffff"),
     "danger_off": ("危險！\n幼童進入警戒區", "#fecaca", "#991b1b"),
+    "safe_in": ("安全\n幼童在安全區內", "#bbf7d0", "#166534"),
+    "left_on": ("危險！\n幼童離開安全區", "#dc2626", "#ffffff"),
+    "left_off": ("危險！\n幼童離開安全區", "#fecaca", "#991b1b"),
 }
 
 
@@ -155,13 +191,17 @@ def is_inside_zone(zone_points, point):
 
 
 def extract_color_hist(frame, x1, y1, x2, y2):
-    """擷取人體軀幹區域並計算 HSV 色彩直方圖。"""
+    """擷取人體軀幹/玩偶中心區域並計算 HSV 色彩直方圖（含邊界裁切防護）。"""
+    fh, fw = frame.shape[:2]
+    x1, x2 = max(0, x1), min(fw, x2)
+    y1, y2 = max(0, y1), min(fh, y2)
+
     h_box = y2 - y1
     w_box = x2 - x1
     if h_box <= 10 or w_box <= 10:
         return None
 
-    # 取人體軀幹中心區塊（避開背景與頭部邊界）
+    # 取中心區塊，避開背景雜訊
     crop_y1 = int(y1 + h_box * 0.2)
     crop_y2 = int(y1 + h_box * 0.8)
     crop_x1 = int(x1 + w_box * 0.15)
@@ -172,16 +212,23 @@ def extract_color_hist(frame, x1, y1, x2, y2):
         return None
 
     hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-    # 計算 H 與 S 維度直方圖
     hist = cv2.calcHist([hsv], [0, 1], None, [30, 32], [0, 180, 0, 256])
     cv2.normalize(hist, hist, alpha=0, beta=1, norm_type=cv2.NORM_MINMAX)
     return hist
 
 
+def box_iou(a, b):
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
+
+
 def find_available_cameras(max_index=5):
     available = []
     for i in range(max_index + 1):
-        cap = cv2.VideoCapture(i)
+        cap = cv2.VideoCapture(i, cv2.CAP_DSHOW)
         if cap.isOpened():
             available.append(i)
             cap.release()
@@ -196,18 +243,21 @@ class MainWindow(QMainWindow):
 
         # ---- 狀態變數 ----
         self.target_id = None
-        self.target_color_hist = None  # 儲存鎖定幼童的衣服顏色特徵
+        self.target_color_hist = None
+        self.target_cls = None
+        self._reset_reid()
         self.boxes = []
         self.drawing_zone = False
         self.zone_points = []
         self.zone_closed = False
         self.setting_target_mode = True
         self._last_frame_size = None
+        self._current_raw_frame = None
 
         self.drawing_rect = False
         self.rect_start = None
         self.rect_cur = None
-        self.mirror = False  # 使用外接/手機鏡頭時預設關閉鏡像
+        self.mirror = False
 
         self._alert_key = None
         self._in_zone_frames = 0
@@ -215,6 +265,10 @@ class MainWindow(QMainWindow):
         self._last_voice_time = 0.0
         self.audio_path = None
         self.settings = QSettings("BaoBao", "GuiApp")
+        saved_mode = str(self.settings.value("zone_mode", ZONE_MODE_DANGER))
+        self.zone_mode = ZONE_MODE_SAFE if saved_mode == ZONE_MODE_SAFE else ZONE_MODE_DANGER
+        self._pending_zone_ratios = self._load_saved_zone()
+
         self.player = QMediaPlayer(self)
         self.player.setVolume(80)
         self.player.error.connect(self._on_player_error)
@@ -245,8 +299,14 @@ class MainWindow(QMainWindow):
         self.status = QStatusBar()
         self.setStatusBar(self.status)
         self.status.showMessage("就緒")
+        self.discord_label = QLabel()
+        self.status.addPermanentWidget(self.discord_label)
+        self._apply_discord_url(str(self.settings.value("discord_url", "")))
+        self.demo_label = QLabel()
+        self.status.addPermanentWidget(self.demo_label)
 
         self._build_menu()
+        self._update_demo_label()
         self._build_central()
         self._load_saved_audio()
 
@@ -278,6 +338,11 @@ class MainWindow(QMainWindow):
         self.set_target_action.setChecked(True)
         self.set_target_action.triggered.connect(self.on_toggle_target_mode)
         target_menu.addAction(self.set_target_action)
+
+        self.demo_mode_action = QAction("展示模式（可鎖定任何物體，用娃娃代替幼童）", self, checkable=True)
+        self.demo_mode_action.setChecked(self.settings.value("demo_mode", "false") == "true")
+        self.demo_mode_action.triggered.connect(self.on_toggle_demo_mode)
+        target_menu.addAction(self.demo_mode_action)
 
         self.clear_target_action = QAction("解除目標鎖定", self)
         self.clear_target_action.triggered.connect(self.on_clear_target)
@@ -314,10 +379,73 @@ class MainWindow(QMainWindow):
         self.test_audio_action.triggered.connect(self.on_test_audio)
         alarm_menu.addAction(self.test_audio_action)
 
+        settings_menu = menubar.addMenu("設定(&S)")
+        discord_action = QAction("Discord 通知網址...", self)
+        discord_action.triggered.connect(self.on_discord_settings)
+        settings_menu.addAction(discord_action)
+
         help_menu = menubar.addMenu("說明(&H)")
         about_action = QAction("關於本系統", self)
         about_action.triggered.connect(self.on_about)
         help_menu.addAction(about_action)
+
+    def on_toggle_demo_mode(self, on):
+        self.settings.setValue("demo_mode", "true" if on else "false")
+        self._update_demo_label()
+        self.status.showMessage("展示模式開啟：點選娃娃即可鎖定" if on else "展示模式關閉：只偵測人", 3000)
+
+    def _update_demo_label(self):
+        self.demo_label.setText("偵測：展示模式（任何物體）" if self.demo_mode_action.isChecked() else "偵測：只偵測人")
+
+    def _apply_discord_url(self, url):
+        url = url.strip()
+        set_webhook_url(url)
+        self.discord_label.setText("Discord：自訂" if url else "Discord：預設（Demo）")
+
+    def on_discord_settings(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Discord 通知網址")
+        dlg.resize(560, 150)
+        layout = QVBoxLayout(dlg)
+        layout.addWidget(QLabel("貼上你的 Discord Webhook 網址（留空 = 使用預設 Demo 頻道）："))
+        edit = QLineEdit(str(self.settings.value("discord_url", "")))
+        edit.setPlaceholderText("https://discord.com/api/webhooks/...")
+        layout.addWidget(edit)
+
+        row = QHBoxLayout()
+        test_btn = QPushButton("測試發送")
+        reset_btn = QPushButton("恢復預設")
+        save_btn = QPushButton("儲存")
+        cancel_btn = QPushButton("取消")
+        for b in (test_btn, reset_btn, save_btn, cancel_btn):
+            row.addWidget(b)
+        layout.addLayout(row)
+
+        def on_test():
+            url = edit.text().strip() or DISCORD_WEBHOOK_URL
+            ok, msg = send_discord_test(url)
+            (QMessageBox.information if ok else QMessageBox.warning)(dlg, "測試結果", msg)
+
+        def on_save():
+            url = edit.text().strip()
+            if url and not url.startswith("https://discord.com/api/webhooks/"):
+                QMessageBox.warning(dlg, "網址格式不對", "Webhook 網址應以 https://discord.com/api/webhooks/ 開頭")
+                return
+            dlg.accept()
+
+        test_btn.clicked.connect(on_test)
+        reset_btn.clicked.connect(lambda: edit.setText(""))
+        save_btn.clicked.connect(on_save)
+        cancel_btn.clicked.connect(dlg.reject)
+
+        if dlg.exec_() == QDialog.Accepted:
+            url = edit.text().strip()
+            if url:
+                self.settings.setValue("discord_url", url)
+            else:
+                self.settings.remove("discord_url")
+            self._apply_discord_url(url)
+            self.status.showMessage("Discord 通知網址已更新", 3000)
 
     def _make_button(self, text, action, checkable=False, name=None, tip=None):
         btn = QPushButton(text)
@@ -337,7 +465,7 @@ class MainWindow(QMainWindow):
         panel.setStyleSheet(PANEL_STYLE)
         panel_layout = QVBoxLayout(panel)
         panel_layout.setContentsMargins(8, 8, 8, 8)
-        panel_layout.setSpacing(4)
+        panel_layout.setSpacing(6)
 
         self.alert_label = QLabel()
         self.alert_label.setAlignment(Qt.AlignCenter)
@@ -352,35 +480,40 @@ class MainWindow(QMainWindow):
         )
         panel_layout.addWidget(self.mode_label)
 
-        target_box = QGroupBox("目標")
+        # 1. 目標管理
+        target_box = QGroupBox("目標設定")
         target_layout = QVBoxLayout(target_box)
-        self.btn_target = self._make_button("鎖定幼童（點選畫面）", self.set_target_action, checkable=True)
+        self.btn_target = self._make_button("鎖定目標（點選畫面）", self.set_target_action, checkable=True)
         self.btn_clear_target = self._make_button("解除鎖定", self.clear_target_action, name="danger")
         target_layout.addWidget(self.btn_target)
         target_layout.addWidget(self.btn_clear_target)
         panel_layout.addWidget(target_box)
 
-        zone_box = QGroupBox("警戒區")
+        # 2. 警戒區（危險區/安全區雙模式）
+        zone_box = QGroupBox("警戒區防護")
         zone_layout = QVBoxLayout(zone_box)
+        self.zone_mode_combo = QComboBox()
+        self.zone_mode_combo.addItem("危險區（進入就警報）", ZONE_MODE_DANGER)
+        self.zone_mode_combo.addItem("安全區（離開就警報）", ZONE_MODE_SAFE)
+        self.zone_mode_combo.setCurrentIndex(self.zone_mode_combo.findData(self.zone_mode))
+        self.zone_mode_combo.activated.connect(self.on_zone_mode_changed)
+        zone_layout.addWidget(self.zone_mode_combo)
+
         self.btn_rect = self._make_button("矩形框選（拖曳）", self.draw_rect_action, checkable=True)
         self.btn_poly = self._make_button("多邊形（逐點點擊）", self.draw_zone_action, checkable=True)
         zone_layout.addWidget(self.btn_rect)
         zone_layout.addWidget(self.btn_poly)
+
         zone_row = QHBoxLayout()
         self.btn_close_zone = self._make_button("封閉區域", self.close_zone_action, name="primary")
-        self.btn_clear_zone = self._make_button("清除", self.clear_zone_action, name="danger")
+        self.btn_clear_zone = self._make_button("清除區域", self.clear_zone_action, name="danger")
         zone_row.addWidget(self.btn_close_zone)
         zone_row.addWidget(self.btn_clear_zone)
         zone_layout.addLayout(zone_row)
         panel_layout.addWidget(zone_box)
 
-        view_box = QGroupBox("顯示")
-        view_layout = QHBoxLayout(view_box)
-        self.btn_mirror = self._make_button("鏡像畫面", self.mirror_action, checkable=True)
-        view_layout.addWidget(self.btn_mirror)
-        panel_layout.addWidget(view_box)
-
-        voice_box = QGroupBox("語音警報")
+        # 3. 語音警報
+        voice_box = QGroupBox("語音警報干預")
         voice_layout = QVBoxLayout(voice_box)
         self.btn_alarm = self._make_button("啟用語音警報", self.alarm_enable_action, checkable=True)
         voice_layout.addWidget(self.btn_alarm)
@@ -388,12 +521,14 @@ class MainWindow(QMainWindow):
         self.audio_label.setWordWrap(True)
         self.audio_label.setStyleSheet("color: #475569; font-size: 12px;")
         voice_layout.addWidget(self.audio_label)
+
         voice_row = QHBoxLayout()
         self.btn_choose_audio = self._make_button("選擇語音檔", self.choose_audio_action)
         self.btn_test_audio = self._make_button("試播", self.test_audio_action)
         voice_row.addWidget(self.btn_choose_audio, 2)
         voice_row.addWidget(self.btn_test_audio, 1)
         voice_layout.addLayout(voice_row)
+
         volume_row = QHBoxLayout()
         volume_label = QLabel("音量")
         volume_label.setStyleSheet("color: #0f172a; font-size: 13px; font-weight: bold;")
@@ -406,17 +541,23 @@ class MainWindow(QMainWindow):
         voice_layout.addLayout(volume_row)
         panel_layout.addWidget(voice_box)
 
-        cam_box = QGroupBox("攝影機")
+        # 4. 視訊來源與顯示
+        cam_box = QGroupBox("視訊來源")
         cam_layout = QVBoxLayout(cam_box)
         self.camera_combo = QComboBox()
         self.camera_combo.addItem(f"攝影機 {self.camera_index}", self.camera_index)
         self.camera_combo.activated.connect(self.on_camera_combo_activated)
-        self.btn_scan = QPushButton("重新掃描攝影機")
+        cam_layout.addWidget(self.camera_combo)
+
+        cam_btn_row = QHBoxLayout()
+        self.btn_scan = QPushButton("重新掃描")
         self.btn_scan.setCursor(Qt.PointingHandCursor)
         self.btn_scan.setMinimumHeight(36)
         self.btn_scan.clicked.connect(self.on_scan_cameras)
-        cam_layout.addWidget(self.camera_combo)
-        cam_layout.addWidget(self.btn_scan)
+        self.btn_mirror = self._make_button("鏡像畫面", self.mirror_action, checkable=True)
+        cam_btn_row.addWidget(self.btn_scan, 2)
+        cam_btn_row.addWidget(self.btn_mirror, 1)
+        cam_layout.addLayout(cam_btn_row)
         panel_layout.addWidget(cam_box)
 
         panel_layout.addStretch(1)
@@ -432,7 +573,7 @@ class MainWindow(QMainWindow):
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
-        scroll.setMinimumWidth(260)
+        scroll.setMinimumWidth(275)
         scroll.setStyleSheet("QScrollArea { background: #f8fafc; border: none; }")
         root.addWidget(self.video_label, 3)
         root.addWidget(scroll, 1)
@@ -462,7 +603,7 @@ class MainWindow(QMainWindow):
             btn.setChecked(act.isChecked())
 
         if self.set_target_action.isChecked():
-            mode = "目前模式：鎖定目標\n點選畫面上的幼童"
+            mode = "目前模式：鎖定目標\n點選畫面上的幼童或玩偶"
         elif self.draw_rect_action.isChecked():
             mode = "目前模式：矩形框選\n在畫面上按住左鍵拖曳"
         elif self.draw_zone_action.isChecked():
@@ -481,31 +622,79 @@ class MainWindow(QMainWindow):
             f"background: {bg}; color: {fg}; border-radius: 14px; padding: 8px; font-size: 20px; font-weight: bold;"
         )
 
-    def _update_alert_indicator(self, target_found, target_in_zone):
+    def _update_alert_indicator(self, target_found, target_danger):
+        safe_mode = self.zone_mode == ZONE_MODE_SAFE
         if self.target_id is None:
             key = "idle"
         elif not self.zone_closed:
             key = "nozone"
         elif not target_found:
             key = "lost"
-        elif target_in_zone:
-            key = "danger_on" if int(time.monotonic() * 3) % 2 == 0 else "danger_off"
+        elif target_danger:
+            blink_on = int(time.monotonic() * 3) % 2 == 0
+            if safe_mode:
+                key = "left_on" if blink_on else "left_off"
+            else:
+                key = "danger_on" if blink_on else "danger_off"
         else:
-            key = "safe"
+            key = "safe_in" if safe_mode else "safe"
         self._set_alert(key)
+
+    def on_zone_mode_changed(self, idx):
+        mode = self.zone_mode_combo.itemData(idx)
+        if mode == self.zone_mode:
+            return
+        self.zone_mode = mode
+        self.settings.setValue("zone_mode", mode)
+        self._in_zone_frames = 0
+        self._out_zone_frames = 0
+        name = "安全區：離開區域警報" if mode == ZONE_MODE_SAFE else "危險區：進入區域警報"
+        self.status.showMessage(f"區域類型已切換為【{name}】", 3000)
+
+    # ------------------------------------------------------------------
+    # 警戒區自動比例存檔與載入
+    # ------------------------------------------------------------------
+    def _save_zone(self):
+        if self.zone_closed and self._last_frame_size is not None:
+            w, h = self._last_frame_size
+            ratios = [[round(x / w, 4), round(y / h, 4)] for x, y in self.zone_points]
+            self.settings.setValue("zone_points", json.dumps(ratios))
+        else:
+            self.settings.remove("zone_points")
+
+    def _load_saved_zone(self):
+        raw = self.settings.value("zone_points", "")
+        if not raw:
+            return None
+        try:
+            ratios = json.loads(str(raw))
+        except ValueError:
+            return None
+        if not isinstance(ratios, list) or len(ratios) < 3:
+            return None
+        return ratios
+
+    def _restore_pending_zone(self):
+        w, h = self._last_frame_size
+        self.zone_points = [(int(rx * w), int(ry * h)) for rx, ry in self._pending_zone_ratios]
+        self.zone_closed = True
+        self._pending_zone_ratios = None
+        self.status.showMessage(f"已自動載入上次儲存之警戒區（{len(self.zone_points)} 頂點）", 3000)
 
     def open_camera(self, index):
         if self.cap is not None:
-            self.cap.release()
+            self.cap.stop()
+            self.cap = None
 
         src = int(index) if isinstance(index, str) and index.isdigit() else index
-        self.cap = cv2.VideoCapture(src)
-        if isinstance(src, str) and (src.startswith("http") or src.startswith("rtsp")):
-            self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-
-        if not self.cap.isOpened():
+        first_cap = open_capture(src)
+        if not first_cap.isOpened():
+            first_cap.release()
             QMessageBox.warning(self, "錯誤", f"無法開啟影像來源：{index}")
             return False
+
+        caps = [first_cap]
+        self.cap = LatestFrameReader(src, opener=lambda s: caps.pop() if caps else open_capture(s)).start()
         self.camera_index = index
         return True
 
@@ -535,11 +724,13 @@ class MainWindow(QMainWindow):
             if ok_input and url.strip():
                 target = url.strip()
                 if self.open_camera(target):
+                    self._reset_all_targets()
                     self._select_combo(target)
                     self.status.showMessage(f"已切換至串流：{target}", 3000)
         else:
             cam_idx = int(choice.split()[-1])
             if self.open_camera(cam_idx):
+                self._reset_all_targets()
                 self._select_combo(cam_idx)
                 self.status.showMessage(f"已切換至攝影機 {cam_idx}", 3000)
 
@@ -556,10 +747,11 @@ class MainWindow(QMainWindow):
             return
         old = self.camera_index
         if self.open_camera(cam):
-            self.target_id = None
-            self.target_color_hist = None
+            self._reset_all_targets()
             self.zone_points = []
             self.zone_closed = False
+            self._pending_zone_ratios = None
+            self._save_zone()
             self.status.showMessage("已切換攝影機，目標與區域已重置", 3000)
         else:
             self.open_camera(old)
@@ -569,7 +761,7 @@ class MainWindow(QMainWindow):
         self.timer.stop()
         current = self.camera_index
         if self.cap is not None:
-            self.cap.release()
+            self.cap.stop()
             self.cap = None
 
         self.status.showMessage("掃描攝影機中...")
@@ -594,12 +786,9 @@ class MainWindow(QMainWindow):
         self.mirror = checked
         self.zone_points = []
         self.zone_closed = False
+        self._pending_zone_ratios = None
+        self._save_zone()
         self.status.showMessage("鏡像狀態已變更，警戒區已清除", 3000)
-
-    def beautify(self, frame, strength=0.6):
-        smooth = cv2.bilateralFilter(frame, 9, 50, 50)
-        out = cv2.addWeighted(smooth, strength, frame, 1 - strength, 0)
-        return cv2.convertScaleAbs(out, alpha=1.0, beta=8)
 
     def on_toggle_target_mode(self, checked):
         self.setting_target_mode = checked
@@ -610,9 +799,19 @@ class MainWindow(QMainWindow):
             self.drawing_rect = False
 
     def on_clear_target(self):
+        self._reset_all_targets()
+        self.status.showMessage("已解除目標鎖定與特徵記憶", 3000)
+
+    def _reset_all_targets(self):
         self.target_id = None
         self.target_color_hist = None
-        self.status.showMessage("已解除目標鎖定與特徵記憶", 3000)
+        self.target_cls = None
+        self._reset_reid()
+
+    def _reset_reid(self):
+        self._others_ids = set()       # 同框出現的非目標，避免搶 ID
+        self._reid_candidate = None    # 當前最相似候選
+        self._reid_streak = 0          # 連續幾幀確認
 
     def on_toggle_draw_zone(self, checked):
         self.drawing_zone = checked
@@ -634,7 +833,8 @@ class MainWindow(QMainWindow):
             self.drawing_zone = False
             self.draw_zone_action.setChecked(False)
             self.draw_zone_action.setText("開始畫警戒區")
-            self.status.showMessage(f"警戒區已封閉（{len(self.zone_points)} 頂點）", 3000)
+            self._save_zone()
+            self.status.showMessage(f"警戒區已封閉並存檔（{len(self.zone_points)} 頂點）", 3000)
         else:
             QMessageBox.information(self, "提示", "至少要點 3 個點才能封閉警戒區")
 
@@ -646,6 +846,8 @@ class MainWindow(QMainWindow):
         self.draw_rect_action.setChecked(False)
         self.drawing_rect = False
         self.rect_start = self.rect_cur = None
+        self._pending_zone_ratios = None
+        self._save_zone()
         self.status.showMessage("已清除警戒區", 3000)
 
     def on_toggle_draw_rect(self, checked):
@@ -684,13 +886,17 @@ class MainWindow(QMainWindow):
             return
 
         if self.setting_target_mode:
-            for track_id, x1, y1, x2, y2 in self.boxes:
+            for item in self.boxes:
+                # 兼容 track_id, x1, y1, x2, y2, cls_id
+                track_id, x1, y1, x2, y2, cls_id = item
                 if x1 <= x <= x2 and y1 <= y <= y2:
                     self.target_id = track_id
-                    # 鎖定當下，計算並保存該目標的衣服特徵直方圖
-                    if hasattr(self, "_current_raw_frame"):
+                    self.target_cls = cls_id
+                    self._reset_reid()
+                    if self._current_raw_frame is not None:
                         self.target_color_hist = extract_color_hist(self._current_raw_frame, x1, y1, x2, y2)
-                    self.status.showMessage(f"已鎖定幼童 ID {track_id}，特徵記憶完成", 3000)
+                    name = self.model.names.get(cls_id, "目標")
+                    self.status.showMessage(f"已鎖定 {name} (ID: {track_id})，特徵記憶完成", 3000)
                     return
 
     def on_video_move(self, event):
@@ -707,7 +913,8 @@ class MainWindow(QMainWindow):
             if right - left > 10 and bottom - top > 10:
                 self.zone_points = [(left, top), (right, top), (right, bottom), (left, bottom)]
                 self.zone_closed = True
-                self.status.showMessage("矩形警戒區已設定", 3000)
+                self._save_zone()
+                self.status.showMessage("矩形警戒區已設定並存檔", 3000)
             self.rect_start = self.rect_cur = None
             self.drawing_rect = False
             self.draw_rect_action.setChecked(False)
@@ -778,8 +985,8 @@ class MainWindow(QMainWindow):
     def _on_player_error(self, *_):
         self.status.showMessage(f"語音播放失敗：{self.player.errorString()}", 6000)
 
-    def _check_voice_alert(self, target_in_zone):
-        if target_in_zone:
+    def _check_voice_alert(self, target_danger):
+        if target_danger:
             self._in_zone_frames += 1
             self._out_zone_frames = 0
         else:
@@ -802,9 +1009,9 @@ class MainWindow(QMainWindow):
     # 影像主迴圈
     # ------------------------------------------------------------------
     def update_frame(self):
-        if self.cap is None or not self.cap.isOpened():
+        if self.cap is None:
             return
-        ok, frame = self.cap.read()
+        ok, frame = self.cap.read(timeout=0)
         if not ok:
             return
 
@@ -813,16 +1020,21 @@ class MainWindow(QMainWindow):
 
         self._current_raw_frame = frame.copy()
         self._last_frame_size = (frame.shape[1], frame.shape[0])
+        if self._pending_zone_ratios is not None:
+            self._restore_pending_zone()
 
+        # 展示模式：娃娃常被識別為 teddy bear 或其他物件，因此不限類別並放寬信心門檻
+        is_demo = self.demo_mode_action.isChecked()
         results = self.model.track(
             frame,
             persist=True,
-            tracker="bytetrack.yaml",
-            classes=[PERSON_CLASS_ID],
+            tracker=TRACKER_CFG,
+            classes=None if is_demo else [PERSON_CLASS_ID],
+            conf=DETECT_CONF if is_demo else 0.25,
             verbose=False,
         )
 
-        annotated = self.beautify(frame)
+        annotated = frame.copy()
         current_boxes = []
         target_in_zone = False
         target_found = False
@@ -831,75 +1043,103 @@ class MainWindow(QMainWindow):
         if boxes.id is not None:
             xyxy = boxes.xyxy.cpu().numpy()
             track_ids = boxes.id.cpu().numpy().astype(int)
+            class_ids = boxes.cls.cpu().numpy().astype(int)
 
-            # 檢查原本鎖定的目標是否還在視野中
             if self.target_id is not None:
                 target_found = self.target_id in track_ids
 
-            # ---- 核心 Re-ID：若目標遺失，進行自動接續 ----
-            if self.target_id is not None and not target_found:
-                # 策略 A：畫面剛好只有一個人（單人兜底，超實用）
-                if len(track_ids) == 1:
-                    new_id = track_ids[0]
-                    self.target_id = new_id
-                    target_found = True
-                    self.status.showMessage(f"單人自動鎖定：接續目標 ID {new_id}", 2000)
-                
-                # 策略 B：畫面有多個人，使用顏色特徵直方圖比對
-                elif self.target_color_hist is not None:
-                    best_score = -1.0
-                    best_id = None
-                    for (x1, y1, x2, y2), track_id in zip(xyxy, track_ids):
-                        hist = extract_color_hist(frame, int(x1), int(y1), int(x2), int(y2))
-                        if hist is not None:
-                            score = cv2.compareHist(self.target_color_hist, hist, cv2.HISTCMP_CORREL)
-                            if score > best_score:
-                                best_score = score
-                                best_id = track_id
+            # 目標在場：記住同框其他人（避免之後跳到大人身上）
+            if target_found:
+                t_idx = list(track_ids).index(self.target_id)
+                tbox = xyxy[t_idx]
+                for box, t in zip(xyxy, track_ids):
+                    if t != self.target_id and box_iou(box, tbox) < 0.3:
+                        self._others_ids.add(int(t))
+                self._reid_candidate = None
+                self._reid_streak = 0
 
-                    # 只要相似度大於 0.45 就接續
-                    if best_score >= REID_SIMILARITY_THRESHOLD:
+            # ---- 核心 Re-ID：若目標遺失，利用 HSV 顏色特徵鎖回 ----
+            if self.target_id is not None and not target_found and self.target_color_hist is not None:
+                best_score = -1.0
+                best_id = None
+                best_cls = None
+                for (x1, y1, x2, y2), track_id, cls_id in zip(xyxy, track_ids, class_ids):
+                    if track_id in self._others_ids:
+                        continue
+                    # 若為一般模式只比對同類別；展示模式則可全域比對
+                    if not is_demo and self.target_cls is not None and cls_id != self.target_cls:
+                        continue
+
+                    hist = extract_color_hist(frame, int(x1), int(y1), int(x2), int(y2))
+                    if hist is not None:
+                        score = cv2.compareHist(self.target_color_hist, hist, cv2.HISTCMP_CORREL)
+                        if score > best_score:
+                            best_score = score
+                            best_id = int(track_id)
+                            best_cls = int(cls_id)
+
+                if best_score >= REID_SIMILARITY_THRESHOLD:
+                    if best_id == self._reid_candidate:
+                        self._reid_streak += 1
+                    else:
+                        self._reid_candidate = best_id
+                        self._reid_streak = 1
+
+                    if self._reid_streak >= REID_CONFIRM_FRAMES:
                         self.target_id = best_id
+                        self.target_cls = best_cls
                         target_found = True
+                        self._reid_candidate = None
+                        self._reid_streak = 0
                         self.status.showMessage(f"特徵比對成功！自動鎖定 ID {best_id} (相似度: {best_score:.2f})", 3000)
+                else:
+                    self._reid_candidate = None
+                    self._reid_streak = 0
 
-            # 繪製標記框與判定警戒區
-            for (x1, y1, x2, y2), track_id in zip(xyxy, track_ids):
+            # 繪製標記框與判定區域
+            for (x1, y1, x2, y2), track_id, cls_id in zip(xyxy, track_ids, class_ids):
                 x1, y1, x2, y2 = int(x1), int(y1), int(x2), int(y2)
-                current_boxes.append((track_id, x1, y1, x2, y2))
+                track_id = int(track_id)
+                cls_id = int(cls_id)
+                current_boxes.append((track_id, x1, y1, x2, y2, cls_id))
 
                 is_target = (track_id == self.target_id)
-                color = COLOR_TARGET if is_target else COLOR_OTHER
-                cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 3 if is_target else 2)
+                is_person = (cls_id == PERSON_CLASS_ID)
+                color = COLOR_TARGET if is_target else (COLOR_OTHER if is_person else COLOR_OBJECT)
+                cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 3 if is_target else (2 if is_person else 1))
 
-                label = f"TARGET id={track_id}" if is_target else f"id={track_id}"
-                cv2.putText(annotated, label, (x1, max(y1 - 10, 15)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
+                cls_name = self.model.names.get(cls_id, "obj")
+                label = f"TARGET {cls_name} id={track_id}" if is_target else f"{cls_name} id={track_id}"
+                cv2.putText(annotated, label, (x1, max(y1 - 10, 15)), cv2.FONT_HERSHEY_SIMPLEX, 0.65, color, 2)
 
                 foot_x, foot_y = get_foot_point(x1, y1, x2, y2)
                 cv2.circle(annotated, (foot_x, foot_y), 5, COLOR_FOOT, -1)
 
-                if is_target:
-                    if self.zone_closed:
-                        target_in_zone = is_inside_zone(self.zone_points, (foot_x, foot_y))
+                if is_target and self.zone_closed:
+                    target_in_zone = is_inside_zone(self.zone_points, (foot_x, foot_y))
+
+        # 危險判定：安全區模式離開為危險，危險區模式進入為危險
+        target_danger = False
+        if self.zone_closed and target_found:
+            if self.zone_mode == ZONE_MODE_SAFE:
+                target_danger = not target_in_zone
+            else:
+                target_danger = target_in_zone
 
         self.boxes = current_boxes
         self._draw_zone(annotated)
-        self._draw_status_overlay(annotated, target_found, target_in_zone)
+        self._draw_status_overlay(annotated, target_found, target_danger)
         self._show_frame(annotated)
 
-        # 更新右側面板的大型狀態燈
-        self._update_alert_indicator(target_found, target_in_zone)
+        # 狀態面板燈號更新
+        self._update_alert_indicator(target_found, target_danger)
 
-        # 語音警報：幼童進入警戒區 -> 播放媽媽預錄語音
-        self._check_voice_alert(target_in_zone)
+        # 語音警報干預
+        self._check_voice_alert(target_danger)
 
-        # ---- 家長推播：目標在警戒區且語音已達觸發條件時，背景發送 Discord 截圖 ----
-        if (
-            target_in_zone
-            and target_found
-            and self._in_zone_frames >= ALERT_ENTER_FRAMES
-        ):
-          send_parent_alert(annotated, self.target_id)
+        # Discord 背景推播（達連續危險門檻時觸發）
+        if target_danger and self._in_zone_frames >= ALERT_ENTER_FRAMES:
+            send_parent_alert(annotated, self.target_id, self.zone_mode)
 
     def _draw_zone(self, annotated):
         if self.drawing_rect and self.rect_start and self.rect_cur:
@@ -907,24 +1147,26 @@ class MainWindow(QMainWindow):
 
         if not self.zone_points:
             return
+        zone_color = COLOR_SAFE_ZONE if self.zone_mode == ZONE_MODE_SAFE else COLOR_ZONE
         pts = np.array(self.zone_points, dtype=np.int32)
         if self.zone_closed and len(pts) >= 3:
             overlay = annotated.copy()
-            cv2.fillPoly(overlay, [pts], COLOR_ZONE)
+            cv2.fillPoly(overlay, [pts], zone_color)
             cv2.addWeighted(overlay, 0.25, annotated, 0.75, 0, dst=annotated)
-            cv2.polylines(annotated, [pts], isClosed=True, color=COLOR_ZONE, thickness=2)
+            cv2.polylines(annotated, [pts], isClosed=True, color=zone_color, thickness=2)
         else:
-            cv2.polylines(annotated, [pts], isClosed=False, color=COLOR_ZONE, thickness=2)
+            cv2.polylines(annotated, [pts], isClosed=False, color=zone_color, thickness=2)
         for px, py in self.zone_points:
-            cv2.circle(annotated, (px, py), 4, COLOR_ZONE, -1)
+            cv2.circle(annotated, (px, py), 4, zone_color, -1)
 
-    def _draw_status_overlay(self, annotated, target_found, target_in_zone):
+    def _draw_status_overlay(self, annotated, target_found, target_danger):
+        safe_mode = self.zone_mode == ZONE_MODE_SAFE
         if self.drawing_rect:
             mode_text = "Drag to draw rect zone"
         elif self.drawing_zone:
             mode_text = f"Drawing zone... points={len(self.zone_points)}"
         elif self.zone_closed:
-            mode_text = "Zone ready"
+            mode_text = "Safe zone ready" if safe_mode else "Danger zone ready"
         else:
             mode_text = "No zone yet"
         cv2.putText(annotated, mode_text, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 0), 2)
@@ -938,13 +1180,14 @@ class MainWindow(QMainWindow):
         cv2.putText(annotated, target_text, (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 0), 2)
 
         if self.zone_closed and target_found:
-            if target_in_zone:
-                cv2.putText(annotated, "DANGER: TARGET IN ZONE!", (10, 100), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 3)
+            if target_danger:
+                danger_text = "DANGER: TARGET LEFT SAFE ZONE!" if safe_mode else "DANGER: TARGET IN ZONE!"
+                cv2.putText(annotated, danger_text, (10, 100), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 3)
             else:
                 cv2.putText(annotated, "Safe", (10, 100), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
 
     def _show_frame(self, frame_bgr):
-        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB) 
+        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
         h, w, ch = rgb.shape
         qimg = QImage(rgb.data, w, h, ch * w, QImage.Format_RGB888)
         pixmap = QPixmap.fromImage(qimg).scaled(
@@ -959,7 +1202,7 @@ class MainWindow(QMainWindow):
         self.timer.stop()
         self.player.stop()
         if self.cap is not None:
-            self.cap.release()
+            self.cap.stop()
         event.accept()
 
 
