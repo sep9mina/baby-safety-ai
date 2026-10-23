@@ -17,8 +17,7 @@
 
 ### 二、系統流程
 
-<img width="2750" height="1536" alt="Gemini_Generated_Image_61e2w561e2w561e2 (1)" src="https://github.com/user-attachments/assets/f3a87c45-8611-4bb6-b377-cad5251ebdeb" />
-
+<img width="2752" height="1536" alt="Gemini_Generated_Image_7mhvwl7mhvwl7mhv (1)" src="https://github.com/user-attachments/assets/c2115de8-a3e7-4953-a63b-eca0439a7b8e" />
 
 #### 核心處理流程包含：
 
