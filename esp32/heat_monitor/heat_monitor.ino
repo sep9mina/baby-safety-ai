@@ -54,9 +54,10 @@ void setup() {
   dht.begin();
 
   WiFi.mode(WIFI_STA);
-  uint8_t mac[6];
-  WiFi.macAddress(mac);
-  snprintf(sensorId, sizeof(sensorId), "%02X%02X%02X", mac[3], mac[4], mac[5]);
+  // 讀晶片出廠燒在 eFuse 的 MAC（WiFi.macAddress() 在 Wi-Fi 尚未啟動時會讀到全 0）
+  uint64_t mac = ESP.getEfuseMac();  // 低位元組 = MAC 第 1 碼
+  snprintf(sensorId, sizeof(sensorId), "%02X%02X%02X",
+           (uint8_t)(mac >> 24), (uint8_t)(mac >> 32), (uint8_t)(mac >> 40));
 
   wm.setConfigPortalBlocking(false);  // 等人設定時，溫度照樣量、照樣從 USB 送
   wm.setConnectTimeout(20);
