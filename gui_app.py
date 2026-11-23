@@ -519,8 +519,13 @@ class MainWindow(QMainWindow):
         set_notify_cooldown(min(max(cooldown, DISCORD_COOLDOWN_RANGE[0]), DISCORD_COOLDOWN_RANGE[1]))
         self.demo_label = QLabel()
         self.status.addPermanentWidget(self.demo_label)
-        # 爐邊溫度（ESP32 + DHT11，USB 自動尋找；沒接也不影響其他功能）
+        # 溫度感測器（ESP32 + DHT11，USB / Wi-Fi 自動接收；沒接也不影響其他功能）
         self.stove = StoveMonitor().start()
+        # 感測器編號與名稱存在本機：{id: {"n": 1, "name": "電鍋"}}；感測器搬位置時在 UI 改名即可
+        try:
+            self.sensor_info = json.loads(str(self.settings.value("sensors", "{}")))
+        except ValueError:
+            self.sensor_info = {}
         self.stove_label = QLabel()
         self.status.addPermanentWidget(self.stove_label)
 
@@ -636,6 +641,9 @@ class MainWindow(QMainWindow):
         cooldown_action = QAction("Discord 通知間隔...", self)
         cooldown_action.triggered.connect(self.on_cooldown_settings)
         settings_menu.addAction(cooldown_action)
+        self.sensor_names_action = QAction("溫度感測器名稱...", self)
+        self.sensor_names_action.triggered.connect(self.on_edit_sensor_names)
+        settings_menu.addAction(self.sensor_names_action)
 
         call_server_action = QAction("視訊通話伺服器...", self)
         call_server_action.triggered.connect(self.on_call_server_settings)
@@ -1004,7 +1012,20 @@ class MainWindow(QMainWindow):
         voice_layout.addLayout(volume_row)
         panel_layout.addWidget(voice_box)
 
-        # 5. 視訊來源與顯示
+        # 5. 溫度感測器（可在這裡為感測器取名，搬位置時直接改名）
+        sensor_box = QGroupBox("溫度感測器")
+        sensor_layout = QVBoxLayout(sensor_box)
+        self.sensors_label = QLabel()
+        self.sensors_label.setWordWrap(True)
+        self.sensors_label.setTextFormat(Qt.RichText)
+        self.sensors_label.setStyleSheet("font-size: 13px; padding: 2px 4px;")
+        sensor_layout.addWidget(self.sensors_label)
+        self.btn_sensor_names = self._make_button("編輯感測器名稱", self.sensor_names_action,
+                                                  tip="例如把感測器取名為「電鍋」；搬到別處時改名即可")
+        sensor_layout.addWidget(self.btn_sensor_names)
+        panel_layout.addWidget(sensor_box)
+
+        # 6. 視訊來源與顯示
         cam_box = QGroupBox("視訊來源")
         cam_layout = QVBoxLayout(cam_box)
         self.camera_combo = QComboBox()
@@ -1796,9 +1817,11 @@ class MainWindow(QMainWindow):
                 cv2.putText(annotated, "Safe", (10, 100), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
 
         # 爐火使用中：畫面上也提示（OpenCV 只能畫英文）
-        if self.stove.stove_hot:
-            cv2.putText(annotated, f"STOVE HOT {self.stove.temp:.0f}C", (10, 135),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
+        hot = self.stove.hot_sensors()
+        if hot:
+            # 畫面只能用英文，以編號表示是哪個感測器（對應面板上的「#1 電鍋」）
+            text = "HOT " + "  ".join(f"#{self._sensor_number(s)} {s.temp:.0f}C" for s in hot)
+            cv2.putText(annotated, text, (10, 135), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
 
     def _show_frame(self, frame_bgr):
         rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB) 
@@ -1812,15 +1835,109 @@ class MainWindow(QMainWindow):
         )
         self.video_label.setPixmap(pixmap)
 
+    # ------------------------------------------------------------------
+    # 溫度感測器：編號、名稱、顯示
+    # ------------------------------------------------------------------
+    def _register_sensor(self, sensor):
+        """第一次看到的感測器給一個固定編號與預設名稱「感測器 N」，存在本機。"""
+        if sensor.id in self.sensor_info:
+            return
+        n = max((v.get("n", 0) for v in self.sensor_info.values()), default=0) + 1
+        self.sensor_info[sensor.id] = {"n": n, "name": f"感測器 {n}"}
+        self._save_sensor_info()
+
+    def _save_sensor_info(self):
+        self.settings.setValue("sensors", json.dumps(self.sensor_info, ensure_ascii=False))
+
+    def _sensor_number(self, sensor):
+        return self.sensor_info.get(sensor.id, {}).get("n", 0)
+
+    def _sensor_name(self, sensor):
+        info = self.sensor_info.get(sensor.id, {})
+        return info.get("name") or f"感測器 {info.get('n', '?')}"
+
     def _update_stove_label(self):
-        self.stove_label.setText(self.stove.describe())
-        self.stove_label.setStyleSheet("color: #dc2626; font-weight: bold;" if self.stove.stove_hot else "")
+        sensors = self.stove.sensor_list()
+        for s in sensors:
+            self._register_sensor(s)
+        active = [s for s in sensors if s.fresh]
+        hot = [s for s in active if s.is_hot]
+
+        # 狀態列：高溫時只列高溫的感測器（紅字），否則列出全部溫度
+        if hot:
+            text = "🔥 " + "、".join(f"{self._sensor_name(s)} {s.temp:.1f}°C" for s in hot) + " 高溫"
+        elif active:
+            text = "｜".join(f"{self._sensor_name(s)} {s.temp:.1f}°C（{s.via}）" for s in active)
+        else:
+            text = "溫度感測器：未連接"
+        self.stove_label.setText(text)
+        self.stove_label.setStyleSheet("color: #dc2626; font-weight: bold;" if hot else "")
+
+        # 面板：每個感測器一行（編號對應畫面上的 #N）
+        if not sensors:
+            self.sensors_label.setText("<span style='color:#64748b'>尚未偵測到感測器</span>")
+            return
+        rows = []
+        for s in sorted(sensors, key=self._sensor_number):
+            name = html.escape(self._sensor_name(s))
+            if not s.fresh:
+                state, color = "離線", "#94a3b8"
+            elif s.is_hot:
+                state, color = f"{s.temp:.1f}°C 🔥高溫", "#dc2626"
+            else:
+                state, color = f"{s.temp:.1f}°C（{s.via}）", "#0f172a"
+            rows.append(f"<span style='color:{color}'><b>#{self._sensor_number(s)} {name}</b>　{state}</span>")
+        self.sensors_label.setText("<br>".join(rows))
+
+    def on_edit_sensor_names(self):
+        known = {s.id: s for s in self.stove.sensor_list()}
+        for s in known.values():
+            self._register_sensor(s)
+        if not self.sensor_info:
+            QMessageBox.information(self, "溫度感測器名稱", "還沒有偵測到任何溫度感測器。\n請先讓感測器開機並連上同一個 Wi-Fi 或 USB。")
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle("溫度感測器名稱")
+        layout = QVBoxLayout(dlg)
+        layout.addWidget(QLabel("幫每個感測器取名字（例如「電鍋」），高溫時會顯示是哪一個。\n"
+                                "感測器搬到別的地方時，在這裡改名即可。"))
+        edits = {}
+        for sid, info in sorted(self.sensor_info.items(), key=lambda kv: kv[1].get("n", 0)):
+            s = known.get(sid)
+            now = f"目前 {s.temp:.1f}°C" if s is not None and s.fresh else "離線"
+            row = QHBoxLayout()
+            row.addWidget(QLabel(f"#{info.get('n')}（{now}）"))
+            edit = QLineEdit(info.get("name", ""))
+            edit.setMaxLength(12)
+            edit.setPlaceholderText(f"感測器 {info.get('n')}")
+            row.addWidget(edit, 1)
+            layout.addLayout(row)
+            edits[sid] = edit
+        btn_row = QHBoxLayout()
+        save_btn = QPushButton("儲存")
+        cancel_btn = QPushButton("取消")
+        btn_row.addStretch(1)
+        btn_row.addWidget(save_btn)
+        btn_row.addWidget(cancel_btn)
+        layout.addLayout(btn_row)
+        save_btn.clicked.connect(dlg.accept)
+        cancel_btn.clicked.connect(dlg.reject)
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        for sid, edit in edits.items():
+            info = self.sensor_info[sid]
+            info["name"] = edit.text().strip() or f"感測器 {info.get('n')}"
+        self._save_sensor_info()
+        self._update_stove_label()
+        self.status.showMessage("感測器名稱已更新", 3000)
 
     def _stove_alert_line(self):
-        """爐火使用中時，Discord 警報多加的一行；否則回傳 None。"""
-        if not self.stove.stove_hot:
+        """有感測器高溫時，Discord 警報多加的一行（指出是哪一個）；否則回傳 None。"""
+        hot = self.stove.hot_sensors()
+        if not hot:
             return None
-        return f"🔥 爐火使用中（目前 {self.stove.temp:.1f}°C），情況更危急，請立刻處理！"
+        where = "、".join(f"{self._sensor_name(s)} {s.temp:.1f}°C" for s in hot)
+        return f"🔥 高溫警示：{where}，情況更危急，請立刻處理！"
 
     def closeEvent(self, event):
         self.stove.stop()
