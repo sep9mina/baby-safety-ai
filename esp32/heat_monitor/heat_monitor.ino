@@ -2,8 +2,9 @@
  * 爐邊溫度監測（ESP32 + DHT11）
  *
  * 把 ESP32 與 DHT11 放在爐子 / 危險區旁邊，每 2 秒量一次溫濕度，送一行 JSON 給電腦上的寶寶守護系統：
- *   {"t":25.0,"h":60.0}   正常讀值（t = 攝氏溫度，h = 相對濕度 %）
- *   {"err":"read"}        DHT11 讀取失敗（多半是接線鬆脫）
+ *   {"id":"5F0FF0","t":25.0,"h":60.0}   正常讀值（t = 攝氏溫度，h = 相對濕度 %）
+ *   {"id":"5F0FF0","err":"read"}        DHT11 讀取失敗（多半是接線鬆脫）
+ * id 是晶片 MAC 位址末 6 碼，每塊板子不同；電腦端用它分辨多個感測器，並讓使用者取名（例如「電鍋」）。
  * 電腦端判斷「爐火使用中」後，孩子靠近危險區時警報會升級。
  *
  * 傳送方式（兩種同時進行，電腦端哪邊收到都可以）
@@ -44,6 +45,7 @@ DHT dht(DHT_PIN, DHT11);
 WiFiUDP udp;
 WiFiManager wm;
 bool wifiAnnounced = false;
+char sensorId[7] = "";  // MAC 末 6 碼，例如 5F0FF0
 
 void setup() {
   Serial.begin(115200);
@@ -52,6 +54,10 @@ void setup() {
   dht.begin();
 
   WiFi.mode(WIFI_STA);
+  uint8_t mac[6];
+  WiFi.macAddress(mac);
+  snprintf(sensorId, sizeof(sensorId), "%02X%02X%02X", mac[3], mac[4], mac[5]);
+
   wm.setConfigPortalBlocking(false);  // 等人設定時，溫度照樣量、照樣從 USB 送
   wm.setConnectTimeout(20);
   wm.setTitle("寶寶守護 爐溫計 Wi-Fi 設定");
@@ -112,11 +118,11 @@ void loop() {
 
   float t = dht.readTemperature();
   float h = dht.readHumidity();
-  char line[48];
+  char line[64];
   if (isnan(t) || isnan(h)) {
-    snprintf(line, sizeof(line), "{\"err\":\"read\"}");
+    snprintf(line, sizeof(line), "{\"id\":\"%s\",\"err\":\"read\"}", sensorId);
   } else {
-    snprintf(line, sizeof(line), "{\"t\":%.1f,\"h\":%.1f}", t, h);
+    snprintf(line, sizeof(line), "{\"id\":\"%s\",\"t\":%.1f,\"h\":%.1f}", sensorId, t, h);
   }
   if (!portal) {
     digitalWrite(LED_PIN, HIGH);
