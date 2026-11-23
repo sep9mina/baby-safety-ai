@@ -57,9 +57,12 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+# ---- 物件類別常數 ----
 PERSON_CLASS_ID = 0
+TEDDY_CLASS_ID = 77             # COCO：teddy bear（比賽展示用泰迪熊代替幼童）
+DEMO_CLASS_IDS = [PERSON_CLASS_ID, TEDDY_CLASS_ID]  # 展示模式偵測的類別（玩偶若被辨識成別類，把編號加進來）
 
-COLOR_TARGET = (0, 0, 255)      # 紅色：鎖定的目標(幼童)
+COLOR_TARGET = (0, 0, 255)      # 紅色：鎖定的目標(幼童/玩偶)
 # 多位幼童時每位用不同顏色（BGR）：紅、橘、紫、粉紅、深藍
 TARGET_COLORS = [(0, 0, 255), (0, 140, 255), (200, 0, 160), (180, 105, 255), (160, 60, 0)]
 TARGET_NAMES = "ABCDEFGHIJ"
@@ -334,6 +337,8 @@ class MainWindow(QMainWindow):
         self._last_voice_time = 0.0
         self.audio_path = None
         self.settings = QSettings("BaoBao", "GuiApp")
+        # 手機倒著架在支架上時畫面會轉 180 度；固定架法通常不會變，所以記住設定
+        self.rotate_180 = str(self.settings.value("rotate_180", "false")) == "true"
         saved_mode = str(self.settings.value("zone_mode", ZONE_MODE_DANGER))
         self.zone_mode = ZONE_MODE_SAFE if saved_mode == ZONE_MODE_SAFE else ZONE_MODE_DANGER
         # 上次存的警戒區（比例座標），等第一幀拿到畫面尺寸後再換算成像素
@@ -415,6 +420,10 @@ class MainWindow(QMainWindow):
         self.mirror_action.setChecked(self.mirror)
         self.mirror_action.triggered.connect(self.on_toggle_mirror)
         view_menu.addAction(self.mirror_action)
+        self.rotate_action = QAction("畫面旋轉 180°（上下顛倒）", self, checkable=True)
+        self.rotate_action.setChecked(self.rotate_180)
+        self.rotate_action.triggered.connect(self.on_toggle_rotate)
+        view_menu.addAction(self.rotate_action)
 
         target_menu = menubar.addMenu("目標(&T)")
         self.set_target_action = QAction("設定目標模式（點擊畫面鎖定幼童，可多位）", self, checkable=True)
@@ -422,7 +431,7 @@ class MainWindow(QMainWindow):
         self.set_target_action.triggered.connect(self.on_toggle_target_mode)
         target_menu.addAction(self.set_target_action)
 
-        self.demo_mode_action = QAction("展示模式（可鎖定任何物體，用娃娃代替幼童）", self, checkable=True)
+        self.demo_mode_action = QAction("展示模式（用泰迪熊代替幼童）", self, checkable=True)
         self.demo_mode_action.setChecked(self.settings.value("demo_mode", "false") == "true")
         self.demo_mode_action.triggered.connect(self.on_toggle_demo_mode)
         target_menu.addAction(self.demo_mode_action)
@@ -582,10 +591,10 @@ class MainWindow(QMainWindow):
     def on_toggle_demo_mode(self, on):
         self.settings.setValue("demo_mode", "true" if on else "false")
         self._update_demo_label()
-        self.status.showMessage("展示模式開啟：點選娃娃即可鎖定" if on else "展示模式關閉：只偵測人", 3000)
+        self.status.showMessage("展示模式開啟：點選泰迪熊即可鎖定" if on else "展示模式關閉：只偵測人", 3000)
 
     def _update_demo_label(self):
-        self.demo_label.setText("偵測：展示模式（任何物體）" if self.demo_mode_action.isChecked() else "偵測：只偵測人")
+        self.demo_label.setText("偵測：展示模式（人＋泰迪熊）" if self.demo_mode_action.isChecked() else "偵測：只偵測人")
 
     def _apply_discord_url(self, url):
         url = url.strip()
@@ -597,7 +606,7 @@ class MainWindow(QMainWindow):
         dlg.setWindowTitle("Discord 通知網址")
         dlg.resize(560, 150)
         layout = QVBoxLayout(dlg)
-        layout.addWidget(QLabel("貼上你的 Discord Webhook 網址（留空 = 使用預設 Demo 網址）："))
+        layout.addWidget(QLabel("貼上你的 Discord Webhook 網址（留空 = 使用預設 Demo 頻道）："))
         edit = QLineEdit(str(self.settings.value("discord_url", "")))
         edit.setPlaceholderText("https://discord.com/api/webhooks/...")
         layout.addWidget(edit)
@@ -655,7 +664,7 @@ class MainWindow(QMainWindow):
         panel.setStyleSheet(PANEL_STYLE)
         panel_layout = QVBoxLayout(panel)
         panel_layout.setContentsMargins(8, 8, 8, 8)
-        panel_layout.setSpacing(4)
+        panel_layout.setSpacing(6)
 
         self.alert_label = QLabel()
         self.alert_label.setAlignment(Qt.AlignCenter)
@@ -670,11 +679,12 @@ class MainWindow(QMainWindow):
         )
         panel_layout.addWidget(self.mode_label)
 
-        target_box = QGroupBox("目標")
+        # 1. 目標管理
+        target_box = QGroupBox("目標設定")
         target_layout = QVBoxLayout(target_box)
         self.btn_target = self._make_button(
-            "鎖定幼童（可點選多位）", self.set_target_action, checkable=True,
-            tip="點畫面上的小朋友加入，再點一次同一位即可取消",
+            "鎖定目標（可點選多位）", self.set_target_action, checkable=True,
+            tip="點畫面上的小朋友或玩偶加入，再點一次同一位即可取消",
         )
         self.btn_clear_target = self._make_button("解除全部鎖定", self.clear_target_action, name="danger")
         target_layout.addWidget(self.btn_target)
@@ -686,6 +696,7 @@ class MainWindow(QMainWindow):
         target_layout.addWidget(self.btn_clear_target)
         panel_layout.addWidget(target_box)
 
+        # 2. 家長視訊通話
         call_box = QGroupBox("家長視訊通話")
         call_layout = QVBoxLayout(call_box)
         self.btn_call = self._make_button("📞 開啟通話畫面", self.call_action, name="primary",
@@ -697,7 +708,8 @@ class MainWindow(QMainWindow):
         call_layout.addWidget(self.btn_call_auto)
         panel_layout.addWidget(call_box)
 
-        zone_box = QGroupBox("警戒區")
+        # 3. 警戒區（危險區/安全區雙模式）
+        zone_box = QGroupBox("警戒區防護")
         zone_layout = QVBoxLayout(zone_box)
         self.zone_mode_combo = QComboBox()
         self.zone_mode_combo.addItem("危險區（進入就警報）", ZONE_MODE_DANGER)
@@ -705,25 +717,22 @@ class MainWindow(QMainWindow):
         self.zone_mode_combo.setCurrentIndex(self.zone_mode_combo.findData(self.zone_mode))
         self.zone_mode_combo.activated.connect(self.on_zone_mode_changed)
         zone_layout.addWidget(self.zone_mode_combo)
+
         self.btn_rect = self._make_button("矩形框選（拖曳）", self.draw_rect_action, checkable=True)
         self.btn_poly = self._make_button("多邊形（逐點點擊）", self.draw_zone_action, checkable=True)
         zone_layout.addWidget(self.btn_rect)
         zone_layout.addWidget(self.btn_poly)
+
         zone_row = QHBoxLayout()
         self.btn_close_zone = self._make_button("封閉區域", self.close_zone_action, name="primary")
-        self.btn_clear_zone = self._make_button("清除", self.clear_zone_action, name="danger")
+        self.btn_clear_zone = self._make_button("清除區域", self.clear_zone_action, name="danger")
         zone_row.addWidget(self.btn_close_zone)
         zone_row.addWidget(self.btn_clear_zone)
         zone_layout.addLayout(zone_row)
         panel_layout.addWidget(zone_box)
 
-        view_box = QGroupBox("顯示")
-        view_layout = QHBoxLayout(view_box)
-        self.btn_mirror = self._make_button("鏡像畫面", self.mirror_action, checkable=True)
-        view_layout.addWidget(self.btn_mirror)
-        panel_layout.addWidget(view_box)
-
-        voice_box = QGroupBox("語音警報")
+        # 4. 語音警報
+        voice_box = QGroupBox("語音警報干預")
         voice_layout = QVBoxLayout(voice_box)
         self.btn_alarm = self._make_button("啟用語音警報", self.alarm_enable_action, checkable=True)
         voice_layout.addWidget(self.btn_alarm)
@@ -731,12 +740,14 @@ class MainWindow(QMainWindow):
         self.audio_label.setWordWrap(True)
         self.audio_label.setStyleSheet("color: #475569; font-size: 12px;")
         voice_layout.addWidget(self.audio_label)
+
         voice_row = QHBoxLayout()
         self.btn_choose_audio = self._make_button("選擇語音檔", self.choose_audio_action)
         self.btn_test_audio = self._make_button("試播", self.test_audio_action)
         voice_row.addWidget(self.btn_choose_audio, 2)
         voice_row.addWidget(self.btn_test_audio, 1)
         voice_layout.addLayout(voice_row)
+
         volume_row = QHBoxLayout()
         volume_label = QLabel("音量")
         volume_label.setStyleSheet("color: #0f172a; font-size: 13px; font-weight: bold;")
@@ -749,17 +760,29 @@ class MainWindow(QMainWindow):
         voice_layout.addLayout(volume_row)
         panel_layout.addWidget(voice_box)
 
-        cam_box = QGroupBox("攝影機")
+        # 5. 視訊來源與顯示
+        cam_box = QGroupBox("視訊來源")
         cam_layout = QVBoxLayout(cam_box)
         self.camera_combo = QComboBox()
         self.camera_combo.addItem(f"攝影機 {self.camera_index}", self.camera_index)
         self.camera_combo.activated.connect(self.on_camera_combo_activated)
-        self.btn_scan = QPushButton("重新掃描攝影機")
+        cam_layout.addWidget(self.camera_combo)
+
+        cam_btn_row = QHBoxLayout()
+        self.btn_scan = QPushButton("重新掃描")
         self.btn_scan.setCursor(Qt.PointingHandCursor)
         self.btn_scan.setMinimumHeight(36)
         self.btn_scan.clicked.connect(self.on_scan_cameras)
-        cam_layout.addWidget(self.camera_combo)
-        cam_layout.addWidget(self.btn_scan)
+        cam_btn_row.addWidget(self.btn_scan)
+        cam_layout.addLayout(cam_btn_row)
+
+        view_row = QHBoxLayout()
+        self.btn_mirror = self._make_button("鏡像畫面", self.mirror_action, checkable=True)
+        self.btn_rotate = self._make_button("上下顛倒", self.rotate_action, checkable=True,
+                                            tip="手機倒著架時，把畫面旋轉 180 度轉正")
+        view_row.addWidget(self.btn_mirror)
+        view_row.addWidget(self.btn_rotate)
+        cam_layout.addLayout(view_row)
         panel_layout.addWidget(cam_box)
 
         panel_layout.addStretch(1)
@@ -775,7 +798,7 @@ class MainWindow(QMainWindow):
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
-        scroll.setMinimumWidth(260)
+        scroll.setMinimumWidth(275)
         scroll.setStyleSheet("QScrollArea { background: #f8fafc; border: none; }")
         root.addWidget(self.video_label, 3)
         root.addWidget(scroll, 1)
@@ -786,6 +809,7 @@ class MainWindow(QMainWindow):
             self.draw_zone_action,
             self.draw_rect_action,
             self.mirror_action,
+            self.rotate_action,
             self.alarm_enable_action,
             self.call_auto_action,
         ):
@@ -801,6 +825,7 @@ class MainWindow(QMainWindow):
             (self.btn_poly, self.draw_zone_action),
             (self.btn_rect, self.draw_rect_action),
             (self.btn_mirror, self.mirror_action),
+            (self.btn_rotate, self.rotate_action),
             (self.btn_alarm, self.alarm_enable_action),
             (self.btn_call_auto, self.call_auto_action),
         ]
@@ -808,7 +833,7 @@ class MainWindow(QMainWindow):
             btn.setChecked(act.isChecked())
 
         if self.set_target_action.isChecked():
-            mode = "目前模式：鎖定目標\n點選幼童加入，再點一次取消"
+            mode = "目前模式：鎖定目標\n點選幼童或玩偶加入，再點一次取消"
         elif self.draw_rect_action.isChecked():
             mode = "目前模式：矩形框選\n在畫面上按住左鍵拖曳"
         elif self.draw_zone_action.isChecked():
@@ -868,8 +893,8 @@ class MainWindow(QMainWindow):
         # 切換模式時重新計算防抖動，避免沿用舊模式的計數直接觸發警報
         self._in_zone_frames = 0
         self._out_zone_frames = 0
-        name = "安全區：幼童離開區域就警報" if mode == ZONE_MODE_SAFE else "危險區：幼童進入區域就警報"
-        self.status.showMessage(f"區域類型已切換為{name}", 3000)
+        name = "安全區：離開區域警報" if mode == ZONE_MODE_SAFE else "危險區：進入區域警報"
+        self.status.showMessage(f"區域類型已切換為【{name}】", 3000)
 
     # ------------------------------------------------------------------
     # 警戒區存檔：以比例座標（0~1）存進 QSettings，換解析度也能對上
@@ -899,7 +924,7 @@ class MainWindow(QMainWindow):
         self.zone_points = [(int(rx * w), int(ry * h)) for rx, ry in self._pending_zone_ratios]
         self.zone_closed = True
         self._pending_zone_ratios = None
-        self.status.showMessage(f"已載入上次的警戒區（{len(self.zone_points)} 頂點）", 3000)
+        self.status.showMessage(f"已自動載入上次儲存之警戒區（{len(self.zone_points)} 頂點）", 3000)
 
     def open_camera(self, index):
         if self.cap is not None:
@@ -1011,6 +1036,17 @@ class MainWindow(QMainWindow):
         self._save_zone()
         self.status.showMessage("鏡像狀態已變更，警戒區已清除", 3000)
 
+    def on_toggle_rotate(self, checked):
+        self.rotate_180 = checked
+        self.settings.setValue("rotate_180", "true" if checked else "false")
+        # 畫面轉了，原本畫的警戒區和鎖定目標的位置都對不上，一併清除
+        self.zone_points = []
+        self.zone_closed = False
+        self._pending_zone_ratios = None
+        self._save_zone()
+        self._reset_targets()
+        self.status.showMessage("畫面方向已變更（旋轉 180°），警戒區與鎖定目標已清除", 3000)
+
     def on_toggle_target_mode(self, checked):
         self.setting_target_mode = checked
         if checked:
@@ -1028,7 +1064,7 @@ class MainWindow(QMainWindow):
         self.targets = []
         self._update_targets_label()
 
-    def _add_target(self, track_id, x1, y1, x2, y2):
+    def _add_target(self, track_id, x1, y1, x2, y2, cls_id=PERSON_CLASS_ID):
         used = {t["name"] for t in self.targets}
         idx = next(i for i in range(len(TARGET_NAMES)) if TARGET_NAMES[i] not in used)
         hist = None
@@ -1038,6 +1074,7 @@ class MainWindow(QMainWindow):
             "id": track_id,
             "name": TARGET_NAMES[idx],
             "color": TARGET_COLORS[idx % len(TARGET_COLORS)],
+            "cls": cls_id,           # 類別（人 / 泰迪熊），Re-ID 只在同類別裡找
             "hist": hist,            # 鎖定當下的衣服顏色特徵
             "found": True,
             "others": set(),         # 曾和「這位」幼童同時出現的人，一定不是他（每位幼童各自記）
@@ -1124,7 +1161,7 @@ class MainWindow(QMainWindow):
             hits = [b for b in self.boxes if b[1] <= x <= b[3] and b[2] <= y <= b[4]]
             if not hits:
                 return
-            track_id, x1, y1, x2, y2 = min(hits, key=lambda b: (b[3] - b[1]) * (b[4] - b[2]))
+            track_id, x1, y1, x2, y2, cls_id = min(hits, key=lambda b: (b[3] - b[1]) * (b[4] - b[2]))
             existing = next((t for t in self.targets if t["id"] == track_id), None)
             if existing is not None:
                 # 再點一次已鎖定的幼童 = 取消這一位
@@ -1134,9 +1171,10 @@ class MainWindow(QMainWindow):
                 self.status.showMessage(f"最多只能鎖定 {len(TARGET_NAMES)} 位", 3000)
                 return
             else:
-                name = self._add_target(track_id, x1, y1, x2, y2)
+                name = self._add_target(track_id, x1, y1, x2, y2, cls_id)
                 self.status.showMessage(
-                    f"已鎖定幼童 {name}（ID {track_id}），目前共 {len(self.targets)} 位；可繼續點選其他小朋友", 3000
+                    f"已鎖定目標 {name}（{self.model.names.get(cls_id, '目標')} ID {track_id}），"
+                    f"目前共 {len(self.targets)} 位；可繼續點選其他目標，特徵記憶完成", 3000
                 )
             self._update_targets_label()
 
@@ -1259,6 +1297,8 @@ class MainWindow(QMainWindow):
         if not ok:
             return
 
+        if self.rotate_180:
+            frame = cv2.rotate(frame, cv2.ROTATE_180)
         if self.mirror:
             frame = cv2.flip(frame, 1)
 
@@ -1272,8 +1312,8 @@ class MainWindow(QMainWindow):
             persist=True,
             tracker=TRACKER_CFG,
             imgsz=INFER_IMGSZ,
-            # 展示模式：娃娃常被 YOLO 認成泰迪熊、消防栓等其他類別，所以不限定只追「人」
-            classes=None if self.demo_mode_action.isChecked() else [PERSON_CLASS_ID],
+            # 展示模式：用泰迪熊代替幼童，只偵測人與泰迪熊，避免椅子、杯子等雜物被框出來或被誤接續
+            classes=DEMO_CLASS_IDS if self.demo_mode_action.isChecked() else [PERSON_CLASS_ID],
             conf=DEMO_DETECT_CONF if self.demo_mode_action.isChecked() else DETECT_CONF,
             verbose=False,
         )
@@ -1291,6 +1331,7 @@ class MainWindow(QMainWindow):
             track_ids = [int(t) for t in boxes.id.cpu().numpy().astype(int)]
             class_ids = boxes.cls.cpu().numpy().astype(int)
             id_to_box = dict(zip(track_ids, xyxy))
+            id_to_cls = dict(zip(track_ids, (int(c) for c in class_ids)))
 
             # 檢查每位鎖定的幼童是否還在視野中
             for t in self.targets:
@@ -1319,6 +1360,9 @@ class MainWindow(QMainWindow):
                 best_id = None
                 for tid, (x1, y1, x2, y2) in id_to_box.items():
                     if tid in claimed or tid in t["others"]:
+                        continue
+                    # 只在同類別裡找回：泰迪熊不見時不能接續到人身上，反之亦然
+                    if id_to_cls[tid] != t["cls"]:
                         continue
                     if tid not in hist_cache:
                         hist_cache[tid] = extract_color_hist(frame, int(x1), int(y1), int(x2), int(y2))
@@ -1352,7 +1396,7 @@ class MainWindow(QMainWindow):
             by_id = {t["id"]: t for t in self.targets if t["found"]}
             for (x1, y1, x2, y2), track_id, cls_id in zip(xyxy, track_ids, class_ids):
                 x1, y1, x2, y2 = int(x1), int(y1), int(x2), int(y2)
-                current_boxes.append((track_id, x1, y1, x2, y2))
+                current_boxes.append((track_id, x1, y1, x2, y2, int(cls_id)))
 
                 target = by_id.get(track_id)
                 is_person = (cls_id == PERSON_CLASS_ID)
@@ -1362,10 +1406,9 @@ class MainWindow(QMainWindow):
                     color = COLOR_OTHER if is_person else COLOR_OBJECT
                 cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 3 if target else (2 if is_person else 1))
 
-                label = f"KID {target['name']} id={track_id}" if target else f"id={track_id}"
-                if not is_person:
-                    label += f" {self.model.names[cls_id]}"
-                cv2.putText(annotated, label, (x1, max(y1 - 10, 15)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
+                cls_name = self.model.names.get(int(cls_id), "obj")
+                label = f"KID {target['name']} {cls_name} id={track_id}" if target else f"{cls_name} id={track_id}"
+                cv2.putText(annotated, label, (x1, max(y1 - 10, 15)), cv2.FONT_HERSHEY_SIMPLEX, 0.65, color, 2)
 
                 foot_x, foot_y = get_foot_point(x1, y1, x2, y2)
                 cv2.circle(annotated, (foot_x, foot_y), 5, COLOR_FOOT, -1)
