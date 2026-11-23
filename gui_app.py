@@ -12,6 +12,8 @@ PyQt5 圖形介面整合版 － 操作者面板版 + 目標顏色特徵自動重
   - 家長視訊回撥：警報附通話連結，家長點開後媽媽的臉出現在家中螢幕
 """
 
+import html
+import importlib.util
 import json
 import os
 import shutil
@@ -94,7 +96,9 @@ DEFAULT_AUDIO_NAMES = ("mom_voice.wav", "mom_voice.mp3")
 # ---------------------------------------------------------------------------
 # 預設網址（Demo 用）；使用者可從選單「設定 → Discord 通知網址」改成自己的，存在本機不進程式碼
 DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/1557385801170559076/MUWJ4qb4wzEyAyrr9KsT_QIFDzsv2psQu2vUCYro1axcxTWv7Xzo8DoFn4XFPd2HQQCV"
-DISCORD_NOTIFY_COOLDOWN = 5.0   # 兩次發送給家長的最短間隔（秒），避免洗版（Discord 限制約每 2 秒 5 則）
+DISCORD_NOTIFY_COOLDOWN = 30.0  # 預設：危險持續時，每 30 秒提醒家長一次（原本 5 秒太頻繁），可從「設定」調整
+DISCORD_COOLDOWN_RANGE = (5, 600)
+_notify_cooldown = DISCORD_NOTIFY_COOLDOWN
 _last_discord_notify_time = 0.0
 _active_webhook_url = DISCORD_WEBHOOK_URL  # 目前實際使用的網址
 
@@ -102,6 +106,11 @@ _active_webhook_url = DISCORD_WEBHOOK_URL  # 目前實際使用的網址
 def set_webhook_url(url):
   global _active_webhook_url
   _active_webhook_url = url or DISCORD_WEBHOOK_URL
+
+
+def set_notify_cooldown(seconds):
+  global _notify_cooldown
+  _notify_cooldown = float(seconds)
 
 
 def send_discord_test(url):
@@ -115,11 +124,13 @@ def send_discord_test(url):
     return False, f"無法連線至 Discord：{e}"
 
 
-def _discord_worker(img_path, child_desc, zone_mode, call_url):
+def _discord_worker(img_path, child_desc, zone_mode, call_url, event_time):
   """在背景執行緒中傳送，保證主畫面完全不掉幀。"""
   try:
     event = "已離開安全區" if zone_mode == ZONE_MODE_SAFE else "已進入危險警戒區"
-    content = f"🚨 **【即時危險警報】**\n偵測到{child_desc}{event}！請立即確認現場狀況！"
+    # 標上事件發生時間，家長才分得出是新的還是舊的警報
+    content = (f"🚨 **【即時危險警報】**\n🕒 發生時間：{event_time}\n"
+               f"偵測到{child_desc}{event}！請立即確認現場狀況！")
     if call_url:
       content += f"\n📞 點此與家中視訊，親自把寶寶叫回來：{call_url}"
     payload = {"content": content}
@@ -138,7 +149,7 @@ def send_parent_alert(frame, child_desc, zone_mode=ZONE_MODE_DANGER, call_url=No
   """觸發推播：儲存標記當下的現場截圖並啟動背景發送。有實際送出回傳 True（冷卻中回傳 False）。"""
   global _last_discord_notify_time
   now = time.monotonic()
-  if now - _last_discord_notify_time < DISCORD_NOTIFY_COOLDOWN:
+  if now - _last_discord_notify_time < _notify_cooldown:
     return False
 
   _last_discord_notify_time = now
@@ -147,8 +158,10 @@ def send_parent_alert(frame, child_desc, zone_mode=ZONE_MODE_DANGER, call_url=No
   cv2.imwrite(img_filename, frame)
 
   # 開啟背景執行緒發送
+  weekday = "一二三四五六日"[time.localtime().tm_wday]
+  event_time = time.strftime(f"%Y/%m/%d（{weekday}）%H:%M:%S")  # 警報觸發當下的時間，不是送達時間
   t = threading.Thread(
-      target=_discord_worker, args=(img_filename, child_desc, zone_mode, call_url), daemon=True
+      target=_discord_worker, args=(img_filename, child_desc, zone_mode, call_url, event_time), daemon=True
   )
   t.start()
   return True
@@ -159,7 +172,47 @@ def send_parent_alert(frame, child_desc, zone_mode=ZONE_MODE_DANGER, call_url=No
 # ---------------------------------------------------------------------------
 # 流程：警報觸發 → Discord 訊息附上通話連結，同時家中電腦自動全螢幕開啟同一個通話房間
 #       → 家長在手機點連結加入 → 媽媽的臉與聲音出現在家中螢幕，直接把小孩叫回來
-DEFAULT_CALL_SERVER = "https://meet.jit.si"
+# meet.jit.si 自 2026 起要求有人登入當主持人才能開會，家中端會卡在「等待主持人」；
+# meet.ffmuc.net（慕尼黑 Freifunk 社群伺服器）不需登入，實測家中端與手機可直接接通
+DEFAULT_CALL_SERVER = "https://meet.ffmuc.net"
+# 警報自動開啟的通話：所有幼童都在畫面上且連續這麼多秒沒有危險，才自動關閉（避免一閃而過就關掉）
+CALL_AUTO_CLOSE_SAFE_SECONDS = 3.0
+# 家中通話視窗開 Chrome 除錯介面（只限本機 127.0.0.1），每秒讀 Jitsi 的「其他參與者人數」，
+# 用來判斷媽媽加入了沒：沒加入前預錄語音持續重播，加入後立刻停
+CALL_DEBUG_PORT = 9235
+_HAS_WEBSOCKET = importlib.util.find_spec("websocket") is not None
+_JITSI_REMOTE_COUNT_JS = """(() => {
+  try {
+    const s = APP.store.getState()['features/base/participants'];
+    if (s && s.remote) return s.remote.size;
+  } catch (e) {}
+  return -1;
+})()"""
+
+
+def jitsi_remote_count(room, page_id_holder):
+  """回傳家中通話頁面上「其他參與者」人數；讀不到回傳 None。page_id_holder 用來記住家中端分頁
+  （Jitsi 載入後會清掉網址參數，只能靠第一次看到的分頁 ID 認）。"""
+  import urllib.request
+  import websocket  # websocket-client
+  pages = json.load(urllib.request.urlopen(f"http://127.0.0.1:{CALL_DEBUG_PORT}/json", timeout=2))
+  pages = [p for p in pages if p.get("type") == "page" and room.lower() in p.get("url", "").lower()]
+  if page_id_holder[0] is None and pages:
+    page_id_holder[0] = pages[0]["id"]
+  page = next((p for p in pages if p["id"] == page_id_holder[0]), None)
+  if page is None:
+    return None
+  ws = websocket.create_connection(page["webSocketDebuggerUrl"], timeout=3, suppress_origin=True)
+  try:
+    ws.send(json.dumps({"id": 1, "method": "Runtime.evaluate",
+                        "params": {"expression": _JITSI_REMOTE_COUNT_JS, "returnByValue": True}}))
+    while True:
+      msg = json.loads(ws.recv())
+      if msg.get("id") == 1:
+        value = msg.get("result", {}).get("result", {}).get("value")
+        return value if isinstance(value, int) and value >= 0 else None
+  finally:
+    ws.close()
 
 
 def new_call_room():
@@ -203,6 +256,65 @@ def find_chromium_browser():
     if path:
       return path
   return None
+
+
+# ---- 左右分割視窗（Windows）：通話視窗放左半、操作介面放右半 ----
+# Chrome 的 --window-size 在高 DPI 螢幕上換算不準（實測 125% 縮放下 600x400 變成 946x631），
+# 所以改成視窗出現後，用 Win32 以實體像素直接擺放，並扣掉 Windows 10 看不見的邊框陰影。
+def _win_find_window(pid):
+  """找某個程序的可見主視窗；找不到回傳 None。"""
+  if sys.platform != "win32":
+    return None
+  import ctypes
+  import ctypes.wintypes as wt
+  user32 = ctypes.windll.user32
+  found = []
+
+  @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+  def _cb(hwnd, _):
+    owner = wt.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+    if owner.value == pid and user32.IsWindowVisible(hwnd) and user32.GetWindowTextLengthW(hwnd) > 0:
+      found.append(hwnd)
+    return True
+
+  user32.EnumWindows(_cb, 0)
+  return found[0] if found else None
+
+
+def _win_split_rects(hwnd):
+  """回傳視窗所在螢幕工作區（扣掉工作列）的左半、右半 (x, y, w, h)，實體像素。"""
+  import ctypes
+  import ctypes.wintypes as wt
+
+  class MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", wt.RECT), ("rcWork", wt.RECT), ("dwFlags", wt.DWORD)]
+
+  info = MONITORINFO()
+  info.cbSize = ctypes.sizeof(MONITORINFO)
+  monitor = ctypes.windll.user32.MonitorFromWindow(hwnd, 2)  # 2 = 最接近的螢幕
+  ctypes.windll.user32.GetMonitorInfoW(monitor, ctypes.byref(info))
+  r = info.rcWork
+  half = (r.right - r.left) // 2
+  height = r.bottom - r.top
+  return (r.left, r.top, half, height), (r.left + half, r.top, (r.right - r.left) - half, height)
+
+
+def _win_place(hwnd, x, y, w, h):
+  """把視窗「看得到的外框」精確擺到指定位置與大小（實體像素）。"""
+  import ctypes
+  import ctypes.wintypes as wt
+  user32 = ctypes.windll.user32
+  user32.ShowWindow(hwnd, 9)  # SW_RESTORE：最大化或全螢幕時先還原，否則擺不動
+  outer, visible = wt.RECT(), wt.RECT()
+  user32.GetWindowRect(hwnd, ctypes.byref(outer))
+  # DWMWA_EXTENDED_FRAME_BOUNDS = 9：實際看得到的外框，差值就是隱形邊框
+  if ctypes.windll.dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(visible), ctypes.sizeof(visible)) != 0:
+    visible = outer
+  left, top = visible.left - outer.left, visible.top - outer.top
+  right, bottom = outer.right - visible.right, outer.bottom - visible.bottom
+  # SWP_NOZORDER | SWP_NOACTIVATE
+  user32.SetWindowPos(hwnd, 0, x - left, y - top, w + left + right, h + top + bottom, 0x0004 | 0x0010)
 
 # ---- Re-ID 顏色比對門檻 ----
 REID_SIMILARITY_THRESHOLD = 0.6   # 相似度高於此值（滿分 1.0）才算候選
@@ -339,6 +451,11 @@ class MainWindow(QMainWindow):
         self.settings = QSettings("BaoBao", "GuiApp")
         # 手機倒著架在支架上時畫面會轉 180 度；固定架法通常不會變，所以記住設定
         self.rotate_180 = str(self.settings.value("rotate_180", "false")) == "true"
+        # 家長自訂的小朋友名字，跟著編號 A/B/C… 存：例如 A=小明，之後鎖定的第一位都叫小明
+        try:
+            self.kid_names = json.loads(str(self.settings.value("kid_names", "{}")))
+        except ValueError:
+            self.kid_names = {}
         saved_mode = str(self.settings.value("zone_mode", ZONE_MODE_DANGER))
         self.zone_mode = ZONE_MODE_SAFE if saved_mode == ZONE_MODE_SAFE else ZONE_MODE_DANGER
         # 上次存的警戒區（比例座標），等第一幀拿到畫面尺寸後再換算成像素
@@ -354,6 +471,14 @@ class MainWindow(QMainWindow):
             self.call_room = new_call_room()
             self.settings.setValue("call_room", self.call_room)
         self._call_proc = None
+        self._call_auto = False          # 這通是警報自動開的（警報解除時要自動關）
+        self._call_safe_since = None     # 開始連續安全的時間點
+        self._geom_before_call = None    # 分割畫面前操作介面的位置大小，通話結束後還原
+        self._split_tries = 0
+        self._call_suppressed = False    # 危險中被手動掛斷：等脫離危險前不再自動重開
+        self._parent_joined = False      # 媽媽是否已加入通話（背景執行緒每秒更新）
+        self._parent_watch_ok = False    # 偵測是否可用（缺套件或讀不到時退回舊行為）
+        self._parent_announced = False
 
         self.model = YOLO(MODEL_NAME)
 
@@ -384,6 +509,11 @@ class MainWindow(QMainWindow):
         self.discord_label = QLabel()
         self.status.addPermanentWidget(self.discord_label)
         self._apply_discord_url(str(self.settings.value("discord_url", "")))
+        try:
+            cooldown = int(self.settings.value("discord_cooldown", int(DISCORD_NOTIFY_COOLDOWN)))
+        except (TypeError, ValueError):
+            cooldown = int(DISCORD_NOTIFY_COOLDOWN)
+        set_notify_cooldown(min(max(cooldown, DISCORD_COOLDOWN_RANGE[0]), DISCORD_COOLDOWN_RANGE[1]))
         self.demo_label = QLabel()
         self.status.addPermanentWidget(self.demo_label)
 
@@ -398,7 +528,7 @@ class MainWindow(QMainWindow):
 
         # 每秒檢查通話視窗是否還開著，更新按鈕文字
         self.call_timer = QTimer(self)
-        self.call_timer.timeout.connect(self._refresh_call_ui)
+        self.call_timer.timeout.connect(self._poll_call)
         self.call_timer.start(1000)
         self._refresh_call_ui()
 
@@ -439,6 +569,10 @@ class MainWindow(QMainWindow):
         self.clear_target_action = QAction("解除全部目標鎖定", self)
         self.clear_target_action.triggered.connect(self.on_clear_target)
         target_menu.addAction(self.clear_target_action)
+
+        self.edit_names_action = QAction("編輯幼童名字...", self)
+        self.edit_names_action.triggered.connect(self.on_edit_kid_names)
+        target_menu.addAction(self.edit_names_action)
 
         zone_menu = menubar.addMenu("警戒區(&Z)")
         self.draw_zone_action = QAction("開始畫警戒區", self, checkable=True)
@@ -491,6 +625,9 @@ class MainWindow(QMainWindow):
         discord_action = QAction("Discord 通知網址...", self)
         discord_action.triggered.connect(self.on_discord_settings)
         settings_menu.addAction(discord_action)
+        cooldown_action = QAction("Discord 通知間隔...", self)
+        cooldown_action.triggered.connect(self.on_cooldown_settings)
+        settings_menu.addAction(cooldown_action)
 
         call_server_action = QAction("視訊通話伺服器...", self)
         call_server_action.triggered.connect(self.on_call_server_settings)
@@ -515,9 +652,14 @@ class MainWindow(QMainWindow):
         return self._call_proc is not None and self._call_proc.poll() is None
 
     def start_call(self, auto=False):
-        """在家中電腦全螢幕開啟通話房間，等家長加入。已開著就不重複開。"""
+        """在家中電腦開啟通話房間（左半螢幕，操作介面移到右半），等家長加入。已開著就不重複開。"""
         if self._call_active():
             return
+        self._call_auto = auto
+        self._call_safe_since = None
+        self._parent_joined = False
+        self._parent_watch_ok = False
+        self._parent_announced = False
         url = call_url_for_home(self.call_server, self.call_room)
         browser = find_chromium_browser()
         if browser:
@@ -533,26 +675,103 @@ class MainWindow(QMainWindow):
                 "--no-default-browser-check",
                 "--use-fake-ui-for-media-stream",
                 "--autoplay-policy=no-user-gesture-required",
-                "--start-fullscreen",
+                f"--remote-debugging-port={CALL_DEBUG_PORT}",  # 只供本機讀取通話人數
                 f"--app={url}",
             ])
+            threading.Thread(
+                target=self._watch_parent, args=(self._call_proc, self.call_room), daemon=True
+            ).start()
+            # Chrome 視窗要等一下才會出現，出現後再排成左右分割
+            if sys.platform == "win32":
+                self._geom_before_call = (self.saveGeometry(), self.isMaximized())
+                self._split_tries = 0
+                QTimer.singleShot(300, self._apply_split_layout)
         else:
             webbrowser.open(url)
-        self.player.stop()  # 媽媽本人要講話了，停掉預錄語音
+        if not auto:
+            # 手動開通話 = 家裡有人要讓媽媽直接講話，停掉預錄語音。
+            # 警報自動開的通話不停：媽媽可能還沒加入，預錄語音要先完整播完，孩子第一時間才聽得到
+            self.player.stop()
         self._refresh_call_ui()
         self.status.showMessage(
             "警報觸發：已開啟通話畫面，等待家長加入" if auto else "已開啟通話畫面，等待家長加入", 5000
         )
 
-    def end_call(self):
+    def _watch_parent(self, proc, room):
+        """背景執行緒：通話視窗開著時每秒讀一次參與人數，更新「媽媽是否已加入」。"""
+        page_id = [None]
+        while proc.poll() is None and proc is self._call_proc:
+            try:
+                count = jitsi_remote_count(room, page_id)
+            except Exception:
+                count = None  # 頁面還在載入、或缺 websocket-client 套件
+            if count is not None:
+                self._parent_watch_ok = True
+                self._parent_joined = count >= 1
+            time.sleep(1)
+
+    def _apply_split_layout(self):
+        if not self._call_active():
+            return
+        hwnd = _win_find_window(self._call_proc.pid)
+        if hwnd is None:
+            self._split_tries += 1
+            if self._split_tries < 40:  # 最多等約 12 秒
+                QTimer.singleShot(300, self._apply_split_layout)
+            return
+        if self.isMaximized() or self.isFullScreen():
+            self.showNormal()
+        left, right = _win_split_rects(int(self.winId()))
+        _win_place(hwnd, *left)
+        _win_place(int(self.winId()), *right)
+
+    def _restore_layout(self):
+        if self._geom_before_call is None:
+            return
+        geom, was_max = self._geom_before_call
+        self._geom_before_call = None
+        self.restoreGeometry(geom)
+        if was_max:
+            self.showMaximized()
+
+    def end_call(self, message="通話已結束"):
         if self._call_active():
             self._call_proc.terminate()
         self._call_proc = None
+        self._call_auto = False
+        self._call_safe_since = None
+        self._parent_joined = False
+        self._parent_watch_ok = False
+        self._parent_announced = False
+        self._restore_layout()
         self._refresh_call_ui()
-        self.status.showMessage("通話已結束", 3000)
+        self.status.showMessage(message, 5000)
+
+    def _poll_call(self):
+        # 使用者直接關掉通話視窗時，也要把操作介面還原
+        if self._call_proc is not None and not self._call_active():
+            self._call_suppressed = True
+            self.end_call()
+            return
+        self._refresh_call_ui()
+
+    def _check_call_auto_close(self, target_danger):
+        """警報自動開的通話：所有幼童都在畫面上、且連續數秒沒有危險，就自動關閉。家長沒加入不影響。"""
+        if not (self._call_auto and self._call_active()):
+            return
+        all_safe = bool(self.targets) and all(t["found"] for t in self.targets) and not target_danger
+        if not all_safe:
+            self._call_safe_since = None  # 還在危險、或有孩子被擋住看不到，都不關
+            return
+        now = time.monotonic()
+        if self._call_safe_since is None:
+            self._call_safe_since = now
+        elif now - self._call_safe_since >= CALL_AUTO_CLOSE_SAFE_SECONDS:
+            self.end_call("孩子回到安全位置，通話已自動關閉")
 
     def on_toggle_call(self):
         if self._call_active():
+            self._call_suppressed = True  # 手動掛斷：危險還在也不要馬上被自動重開
             self.end_call()
         else:
             self.start_call()
@@ -600,6 +819,20 @@ class MainWindow(QMainWindow):
         url = url.strip()
         set_webhook_url(url)
         self.discord_label.setText("Discord：自訂" if url else "Discord：預設（Demo）")
+
+    def on_cooldown_settings(self):
+        lo, hi = DISCORD_COOLDOWN_RANGE
+        current = int(self.settings.value("discord_cooldown", int(DISCORD_NOTIFY_COOLDOWN)))
+        seconds, ok = QInputDialog.getInt(
+            self, "Discord 通知間隔",
+            f"幼童持續處於危險時，每隔幾秒再通知家長一次（{lo}～{hi} 秒，建議 30～60）：",
+            current, lo, hi, 5,
+        )
+        if not ok:
+            return
+        self.settings.setValue("discord_cooldown", seconds)
+        set_notify_cooldown(seconds)
+        self.status.showMessage(f"Discord 通知間隔已設為 {seconds} 秒", 3000)
 
     def on_discord_settings(self):
         dlg = QDialog(self)
@@ -693,6 +926,9 @@ class MainWindow(QMainWindow):
         self.targets_label.setTextFormat(Qt.RichText)
         self.targets_label.setStyleSheet("font-size: 13px; padding: 2px 4px;")
         target_layout.addWidget(self.targets_label)
+        self.btn_edit_names = self._make_button("編輯幼童名字", self.edit_names_action,
+                                                tip="幫 A、B… 取小朋友的名字，Discord 通知會顯示名字")
+        target_layout.addWidget(self.btn_edit_names)
         target_layout.addWidget(self.btn_clear_target)
         panel_layout.addWidget(target_box)
 
@@ -852,6 +1088,50 @@ class MainWindow(QMainWindow):
             f"background: {bg}; color: {fg}; border-radius: 14px; padding: 8px; font-size: 20px; font-weight: bold;"
         )
 
+    def _kid_label(self, t):
+        """面板與 Discord 用的稱呼：有取名字就是「小明（幼童 A）」，沒取就是「幼童 A」"""
+        name = self.kid_names.get(t["name"], "").strip()
+        return f"{name}（幼童 {t['name']}）" if name else f"幼童 {t['name']}"
+
+    def on_edit_kid_names(self):
+        # 已鎖定的幼童就編他們；還沒鎖定時先讓家長預先設定 A、B、C
+        letters = [t["name"] for t in self.targets] or list(TARGET_NAMES[:3])
+        dlg = QDialog(self)
+        dlg.setWindowTitle("編輯幼童名字")
+        layout = QVBoxLayout(dlg)
+        layout.addWidget(QLabel("幫小朋友取名字，Discord 通知會顯示名字（留空 = 只顯示編號）：\n"
+                                "名字跟著編號記住，例如 A＝小明，之後鎖定的第一位都會叫小明。"))
+        edits = {}
+        for letter in letters:
+            row = QHBoxLayout()
+            row.addWidget(QLabel(f"幼童 {letter}："))
+            edit = QLineEdit(self.kid_names.get(letter, ""))
+            edit.setMaxLength(12)
+            edit.setPlaceholderText("例如：小明")
+            row.addWidget(edit, 1)
+            layout.addLayout(row)
+            edits[letter] = edit
+        btn_row = QHBoxLayout()
+        save_btn = QPushButton("儲存")
+        cancel_btn = QPushButton("取消")
+        btn_row.addStretch(1)
+        btn_row.addWidget(save_btn)
+        btn_row.addWidget(cancel_btn)
+        layout.addLayout(btn_row)
+        save_btn.clicked.connect(dlg.accept)
+        cancel_btn.clicked.connect(dlg.reject)
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        for letter, edit in edits.items():
+            name = edit.text().strip()
+            if name:
+                self.kid_names[letter] = name
+            else:
+                self.kid_names.pop(letter, None)
+        self.settings.setValue("kid_names", json.dumps(self.kid_names, ensure_ascii=False))
+        self._update_targets_label()
+        self.status.showMessage("幼童名字已更新", 3000)
+
     def _update_targets_label(self):
         if not self.targets:
             self.targets_label.setText("<span style='color:#64748b'>尚未鎖定任何幼童</span>")
@@ -862,7 +1142,7 @@ class MainWindow(QMainWindow):
             state = "" if t.get("found", True) else "（離開畫面）"
             parts.append(
                 f"<span style='color:rgb({r},{g},{b}); font-weight:bold'>●</span> "
-                f"幼童 {t['name']}（ID {t['id']}）{state}"
+                f"{html.escape(self._kid_label(t))}（ID {t['id']}）{state}"
             )
         self.targets_label.setText(f"已鎖定 {len(self.targets)} 位：<br>" + "<br>".join(parts))
 
@@ -1166,14 +1446,14 @@ class MainWindow(QMainWindow):
             if existing is not None:
                 # 再點一次已鎖定的幼童 = 取消這一位
                 self.targets.remove(existing)
-                self.status.showMessage(f"已取消鎖定幼童 {existing['name']}（ID {track_id}）", 3000)
+                self.status.showMessage(f"已取消鎖定{self._kid_label(existing)}（ID {track_id}）", 3000)
             elif len(self.targets) >= len(TARGET_NAMES):
                 self.status.showMessage(f"最多只能鎖定 {len(TARGET_NAMES)} 位", 3000)
                 return
             else:
                 name = self._add_target(track_id, x1, y1, x2, y2, cls_id)
                 self.status.showMessage(
-                    f"已鎖定目標 {name}（{self.model.names.get(cls_id, '目標')} ID {track_id}），"
+                    f"已鎖定{self._kid_label({'name': name})}（{self.model.names.get(cls_id, '目標')} ID {track_id}），"
                     f"目前共 {len(self.targets)} 位；可繼續點選其他目標，特徵記憶完成", 3000
                 )
             self._update_targets_label()
@@ -1265,6 +1545,16 @@ class MainWindow(QMainWindow):
         self.status.showMessage(f"語音播放失敗：{self.player.errorString()}", 6000)
 
     def _check_voice_alert(self, target_danger):
+        # 媽媽已加入通話：立刻停掉預錄語音，由媽媽本人喊話（不論危險是否還在）
+        if self._call_active() and self._parent_joined:
+            if self.player.state() == QMediaPlayer.PlayingState:
+                self.player.stop()
+            if not self._parent_announced:
+                self._parent_announced = True
+                self.status.showMessage("媽媽已加入通話，停止預錄語音", 5000)
+        elif self._parent_announced:
+            self._parent_announced = False  # 媽媽中途離開：危險還在的話語音會恢復重播
+
         # 計數器沿用原名稱：_in_zone_frames 代表「連續處於危險狀態」的幀數
         if target_danger:
             self._in_zone_frames += 1
@@ -1277,8 +1567,10 @@ class MainWindow(QMainWindow):
 
         if not self.alarm_enable_action.isChecked():
             return
-        if self._call_active():
-            return  # 視訊通話中由媽媽本人喊話，不播預錄語音以免蓋過
+        if self._call_active() and (self._parent_joined or not _HAS_WEBSOCKET):
+            # 媽媽已在通話中，不播預錄語音以免蓋過；
+            # 沒裝 websocket-client 無法偵測時，退回舊做法：通話開著就不重播
+            return
         if self._in_zone_frames < ALERT_ENTER_FRAMES:
             return
         if self.player.state() == QMediaPlayer.PlayingState:
@@ -1386,7 +1678,7 @@ class MainWindow(QMainWindow):
                         t["streak"] = 0
                         claimed.add(best_id)
                         self.status.showMessage(
-                            f"特徵比對成功！幼童 {t['name']} 自動接續為 ID {best_id} (相似度: {best_score:.2f})", 3000
+                            f"特徵比對成功！{self._kid_label(t)} 自動接續為 ID {best_id} (相似度: {best_score:.2f})", 3000
                         )
                 else:
                     t["cand"] = None
@@ -1437,11 +1729,17 @@ class MainWindow(QMainWindow):
 
         # ---- 家長推播：有幼童處於危險狀態且語音已達觸發條件時，背景發送 Discord 截圖 ----
         if target_danger and self._in_zone_frames >= ALERT_ENTER_FRAMES:
-            desc = "、".join(f"幼童 {t['name']}（ID {t['id']}）" for t in danger_targets)
-            sent = send_parent_alert(annotated, desc, self.zone_mode, self.parent_call_url())
-            # 警報送出的同時把家中通話畫面開好，家長一點連結媽媽的臉就會出現
-            if sent and self.call_auto_action.isChecked():
+            desc = "、".join(self._kid_label(t) for t in danger_targets)
+            send_parent_alert(annotated, desc, self.zone_mode, self.parent_call_url())
+            # 同時把家中通話畫面開好，家長一點連結媽媽的臉就會出現。
+            # 不跟 Discord 冷卻綁在一起：通話自動關閉後孩子又回到危險時，即使 Discord 還在冷卻也要重新開
+            if self.call_auto_action.isChecked() and not self._call_suppressed:
                 self.start_call(auto=True)
+        if not target_danger:
+            self._call_suppressed = False  # 孩子脫離危險後，下次危險才能再自動開
+
+        # 警報解除（孩子回到安全位置）時，自動關閉警報開啟的通話
+        self._check_call_auto_close(target_danger)
 
     def _draw_zone(self, annotated):
         if self.drawing_rect and self.rect_start and self.rect_cur:
