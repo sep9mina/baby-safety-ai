@@ -405,6 +405,52 @@ def extract_color_hist(frame, x1, y1, x2, y2):
     return hist
 
 
+_CJK_FONT_PATHS = (
+    r"C:\Windows\Fonts\msjhbd.ttc",   # 微軟正黑體 粗體
+    r"C:\Windows\Fonts\msjh.ttc",
+    r"C:\Windows\Fonts\mingliu.ttc",
+    "/System/Library/Fonts/PingFang.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+)
+_cjk_font_cache = {}
+
+
+def _cjk_font(size):
+    if size not in _cjk_font_cache:
+        from PIL import ImageFont
+        font = None
+        for path in _CJK_FONT_PATHS:
+            if os.path.isfile(path):
+                try:
+                    font = ImageFont.truetype(path, size)
+                    break
+                except OSError:
+                    continue
+        _cjk_font_cache[size] = font
+    return _cjk_font_cache[size]
+
+
+def put_text_cjk(img, text, org, size, color_bgr):
+    """在影像上畫中文（OpenCV 的 putText 不支援中文）。org 是文字左上角。
+    只轉換文字所在的小區塊，不影響整體效能。找不到中文字型時回傳 False，由呼叫端改畫英文。"""
+    font = _cjk_font(size)
+    if font is None:
+        return False
+    from PIL import Image, ImageDraw
+    left, top, right, bottom = font.getbbox(text, stroke_width=2)
+    x0, y0 = max(0, org[0]), max(0, org[1])
+    x1 = min(img.shape[1], org[0] + right + 2)
+    y1 = min(img.shape[0], org[1] + bottom + 2)
+    if x1 <= x0 or y1 <= y0:
+        return True
+    region = Image.fromarray(cv2.cvtColor(img[y0:y1, x0:x1], cv2.COLOR_BGR2RGB))
+    b, g, r = color_bgr
+    ImageDraw.Draw(region).text((org[0] - x0, org[1] - y0), text, font=font, fill=(r, g, b),
+                                stroke_width=2, stroke_fill=(255, 255, 255))
+    img[y0:y1, x0:x1] = cv2.cvtColor(np.array(region), cv2.COLOR_RGB2BGR)
+    return True
+
+
 def box_iou(a, b):
     ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
     iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
@@ -1819,9 +1865,12 @@ class MainWindow(QMainWindow):
         # 爐火使用中：畫面上也提示（OpenCV 只能畫英文）
         hot = self.stove.hot_sensors()
         if hot:
-            # 畫面只能用英文，以編號表示是哪個感測器（對應面板上的「#1 電鍋」）
-            text = "HOT " + "  ".join(f"#{self._sensor_number(s)} {s.temp:.0f}C" for s in hot)
-            cv2.putText(annotated, text, (10, 135), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
+            # 用使用者取的名字標示是哪個感測器高溫，例如「電鍋 47°C 高溫」
+            text = "　".join(f"{self._sensor_name(s)} {s.temp:.0f}°C" for s in hot) + " 高溫"
+            if not put_text_cjk(annotated, text, (10, 110), 30, (0, 0, 255)):
+                # 找不到中文字型：退回英文編號
+                text = "HOT " + "  ".join(f"#{self._sensor_number(s)} {s.temp:.0f}C" for s in hot)
+                cv2.putText(annotated, text, (10, 135), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
 
     def _show_frame(self, frame_bgr):
         rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB) 
