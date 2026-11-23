@@ -74,6 +74,8 @@ ZONE_MODE_DANGER = "danger"     # 危險區：幼童「進入」區域就警報
 ZONE_MODE_SAFE = "safe"         # 安全區：幼童「離開」區域就警報
 
 MODEL_NAME = "yolo11n.pt"
+# 推論輸入尺寸：本機無 CUDA 只能用 CPU，640 每幀約 78ms 會拖慢介面；416 約 52ms，辨識幼童仍足夠
+INFER_IMGSZ = 416
 TRACKER_CFG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bytetrack_custom.yaml")
 
 # ---- 語音警報參數 ----
@@ -118,7 +120,10 @@ def _discord_worker(img_path, child_desc, zone_mode, call_url):
     payload = {"content": content}
     with open(img_path, "rb") as f:
       files = {"file": (os.path.basename(img_path), f, "image/jpeg")}
-      requests.post(_active_webhook_url, data=payload, files=files, timeout=5)
+      r = requests.post(_active_webhook_url, data=payload, files=files, timeout=5)
+    if r.status_code not in (200, 204):
+      print(f"⚠️ [通知失敗] Discord 回應 HTTP {r.status_code}：{r.text[:100]}")
+      return
     print(f"[通知成功] 已發送即時危險截圖至 Discord ({child_desc})")
   except Exception as e:
     print(f"⚠️ [通知失敗] 無法連線至 Discord: {e}")
@@ -1253,6 +1258,7 @@ class MainWindow(QMainWindow):
             frame,
             persist=True,
             tracker=TRACKER_CFG,
+            imgsz=INFER_IMGSZ,
             # 展示模式：娃娃常被 YOLO 認成泰迪熊、消防栓等其他類別，所以不限定只追「人」
             classes=None if self.demo_mode_action.isChecked() else [PERSON_CLASS_ID],
             verbose=False,
