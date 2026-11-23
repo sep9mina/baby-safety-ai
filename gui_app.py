@@ -76,6 +76,8 @@ ZONE_MODE_SAFE = "safe"         # 安全區：幼童「離開」區域就警報
 MODEL_NAME = "yolo11n.pt"
 # 推論輸入尺寸：本機無 CUDA 只能用 CPU，640 每幀約 78ms 會拖慢介面；416 約 52ms，辨識幼童仍足夠
 INFER_IMGSZ = 416
+DETECT_CONF = 0.25              # 一般模式信心門檻（YOLO 預設值）
+DEMO_DETECT_CONF = 0.15         # 展示模式：娃娃的信心分數通常偏低，放寬才抓得到
 TRACKER_CFG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bytetrack_custom.yaml")
 
 # ---- 語音警報參數 ----
@@ -258,6 +260,11 @@ def is_inside_zone(zone_points, point):
 
 def extract_color_hist(frame, x1, y1, x2, y2):
     """擷取人體軀幹區域並計算 HSV 色彩直方圖。"""
+    # YOLO 的框可能超出畫面（例如出現負座標），先裁回畫面範圍，否則切片會取錯區域
+    fh, fw = frame.shape[:2]
+    x1, x2 = max(0, x1), min(fw, x2)
+    y1, y2 = max(0, y1), min(fh, y2)
+
     h_box = y2 - y1
     w_box = x2 - x1
     if h_box <= 10 or w_box <= 10:
@@ -291,7 +298,8 @@ def box_iou(a, b):
 def find_available_cameras(max_index=5):
     available = []
     for i in range(max_index + 1):
-        cap = cv2.VideoCapture(i)
+        # Windows 用 DirectShow 探測：預設的 MSMF 對不存在的編號要等很久，掃描會卡住
+        cap = cv2.VideoCapture(i, cv2.CAP_DSHOW)
         if cap.isOpened():
             available.append(i)
             cap.release()
@@ -937,11 +945,13 @@ class MainWindow(QMainWindow):
             if ok_input and url.strip():
                 target = url.strip()
                 if self.open_camera(target):
+                    self._reset_targets()
                     self._select_combo(target)
                     self.status.showMessage(f"已切換至串流：{target}", 3000)
         else:
             cam_idx = int(choice.split()[-1])
             if self.open_camera(cam_idx):
+                self._reset_targets()
                 self._select_combo(cam_idx)
                 self.status.showMessage(f"已切換至攝影機 {cam_idx}", 3000)
 
@@ -958,8 +968,7 @@ class MainWindow(QMainWindow):
             return
         old = self.camera_index
         if self.open_camera(cam):
-            self.targets = []
-            self._update_targets_label()
+            self._reset_targets()
             self.zone_points = []
             self.zone_closed = False
             self._pending_zone_ratios = None
@@ -1011,9 +1020,13 @@ class MainWindow(QMainWindow):
             self.drawing_rect = False
 
     def on_clear_target(self):
+        self._reset_targets()
+        self.status.showMessage("已解除全部目標鎖定與特徵記憶", 3000)
+
+    def _reset_targets(self):
+        # 換影像來源後追蹤 ID 會重新編號，舊的鎖定對不上新畫面，必須清掉
         self.targets = []
         self._update_targets_label()
-        self.status.showMessage("已解除全部目標鎖定與特徵記憶", 3000)
 
     def _add_target(self, track_id, x1, y1, x2, y2):
         used = {t["name"] for t in self.targets}
@@ -1261,6 +1274,7 @@ class MainWindow(QMainWindow):
             imgsz=INFER_IMGSZ,
             # 展示模式：娃娃常被 YOLO 認成泰迪熊、消防栓等其他類別，所以不限定只追「人」
             classes=None if self.demo_mode_action.isChecked() else [PERSON_CLASS_ID],
+            conf=DEMO_DETECT_CONF if self.demo_mode_action.isChecked() else DETECT_CONF,
             verbose=False,
         )
 
