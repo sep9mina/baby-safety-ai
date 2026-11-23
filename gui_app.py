@@ -31,6 +31,7 @@ import cv2
 import numpy as np
 from ultralytics import YOLO
 
+from heat_sensor import StoveMonitor
 from stream_reader import LatestFrameReader, open_capture
 
 from PyQt5.QtCore import QSettings, Qt, QTimer, QUrl
@@ -124,13 +125,15 @@ def send_discord_test(url):
     return False, f"無法連線至 Discord：{e}"
 
 
-def _discord_worker(img_path, child_desc, zone_mode, call_url, event_time):
+def _discord_worker(img_path, child_desc, zone_mode, call_url, event_time, extra=None):
   """在背景執行緒中傳送，保證主畫面完全不掉幀。"""
   try:
     event = "已離開安全區" if zone_mode == ZONE_MODE_SAFE else "已進入危險警戒區"
     # 標上事件發生時間，家長才分得出是新的還是舊的警報
     content = (f"🚨 **【即時危險警報】**\n🕒 發生時間：{event_time}\n"
                f"偵測到{child_desc}{event}！請立即確認現場狀況！")
+    if extra:
+      content += f"\n{extra}"  # 例如爐火使用中
     if call_url:
       content += f"\n📞 點此與家中視訊，親自把寶寶叫回來：{call_url}"
     payload = {"content": content}
@@ -145,7 +148,7 @@ def _discord_worker(img_path, child_desc, zone_mode, call_url, event_time):
     print(f"⚠️ [通知失敗] 無法連線至 Discord: {e}")
 
 
-def send_parent_alert(frame, child_desc, zone_mode=ZONE_MODE_DANGER, call_url=None):
+def send_parent_alert(frame, child_desc, zone_mode=ZONE_MODE_DANGER, call_url=None, extra=None):
   """觸發推播：儲存標記當下的現場截圖並啟動背景發送。有實際送出回傳 True（冷卻中回傳 False）。"""
   global _last_discord_notify_time
   now = time.monotonic()
@@ -161,7 +164,7 @@ def send_parent_alert(frame, child_desc, zone_mode=ZONE_MODE_DANGER, call_url=No
   weekday = "一二三四五六日"[time.localtime().tm_wday]
   event_time = time.strftime(f"%Y/%m/%d（{weekday}）%H:%M:%S")  # 警報觸發當下的時間，不是送達時間
   t = threading.Thread(
-      target=_discord_worker, args=(img_filename, child_desc, zone_mode, call_url, event_time), daemon=True
+      target=_discord_worker, args=(img_filename, child_desc, zone_mode, call_url, event_time, extra), daemon=True
   )
   t.start()
   return True
@@ -516,6 +519,10 @@ class MainWindow(QMainWindow):
         set_notify_cooldown(min(max(cooldown, DISCORD_COOLDOWN_RANGE[0]), DISCORD_COOLDOWN_RANGE[1]))
         self.demo_label = QLabel()
         self.status.addPermanentWidget(self.demo_label)
+        # 爐邊溫度（ESP32 + DHT11，USB 自動尋找；沒接也不影響其他功能）
+        self.stove = StoveMonitor().start()
+        self.stove_label = QLabel()
+        self.status.addPermanentWidget(self.stove_label)
 
         self._build_menu()
         self._update_demo_label()
@@ -529,6 +536,7 @@ class MainWindow(QMainWindow):
         # 每秒檢查通話視窗是否還開著，更新按鈕文字
         self.call_timer = QTimer(self)
         self.call_timer.timeout.connect(self._poll_call)
+        self.call_timer.timeout.connect(self._update_stove_label)
         self.call_timer.start(1000)
         self._refresh_call_ui()
 
@@ -1730,7 +1738,7 @@ class MainWindow(QMainWindow):
         # ---- 家長推播：有幼童處於危險狀態且語音已達觸發條件時，背景發送 Discord 截圖 ----
         if target_danger and self._in_zone_frames >= ALERT_ENTER_FRAMES:
             desc = "、".join(self._kid_label(t) for t in danger_targets)
-            send_parent_alert(annotated, desc, self.zone_mode, self.parent_call_url())
+            send_parent_alert(annotated, desc, self.zone_mode, self.parent_call_url(), self._stove_alert_line())
             # 同時把家中通話畫面開好，家長一點連結媽媽的臉就會出現。
             # 不跟 Discord 冷卻綁在一起：通話自動關閉後孩子又回到危險時，即使 Discord 還在冷卻也要重新開
             if self.call_auto_action.isChecked() and not self._call_suppressed:
@@ -1787,6 +1795,11 @@ class MainWindow(QMainWindow):
             else:
                 cv2.putText(annotated, "Safe", (10, 100), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
 
+        # 爐火使用中：畫面上也提示（OpenCV 只能畫英文）
+        if self.stove.stove_hot:
+            cv2.putText(annotated, f"STOVE HOT {self.stove.temp:.0f}C", (10, 135),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
+
     def _show_frame(self, frame_bgr):
         rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB) 
         h, w, ch = rgb.shape
@@ -1799,7 +1812,18 @@ class MainWindow(QMainWindow):
         )
         self.video_label.setPixmap(pixmap)
 
+    def _update_stove_label(self):
+        self.stove_label.setText(self.stove.describe())
+        self.stove_label.setStyleSheet("color: #dc2626; font-weight: bold;" if self.stove.stove_hot else "")
+
+    def _stove_alert_line(self):
+        """爐火使用中時，Discord 警報多加的一行；否則回傳 None。"""
+        if not self.stove.stove_hot:
+            return None
+        return f"🔥 爐火使用中（目前 {self.stove.temp:.1f}°C），情況更危急，請立刻處理！"
+
     def closeEvent(self, event):
+        self.stove.stop()
         self.timer.stop()
         self.player.stop()
         if self.cap is not None:
